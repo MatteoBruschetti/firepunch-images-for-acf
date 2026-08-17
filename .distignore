@@ -1,0 +1,13 @@
+# Files and folders that must never reach the WordPress.org SVN trunk
+# or the plugin ZIP that users download.
+
+/.git
+/.github
+/.wordpress-org
+/.gitignore
+/.gitattributes
+/.distignore
+
+# macOS Finder metadata: leaks local directory state, including the names of
+# sibling files that were never meant to be published.
+.DS_Store

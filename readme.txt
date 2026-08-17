@@ -4,7 +4,7 @@ Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
 Tested up to: 7.0
 Requires PHP: 8.1
-Stable tag: 2.2.2
+Stable tag: 2.2.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -26,7 +26,7 @@ https://www.youtube.com/watch?v=oEg8D7W3K1U
 4. **Smart HTML5 Fallback:** The plugin automatically rewrites the frontend output into a robust `<picture>` tag. The browser will dynamically load the best possible format based on user compatibility, seamlessly prioritizing **AVIF**, falling back to **WebP**, and using the original **JPG** or **PNG** as the ultimate safety fallback.
 
 ### Key Features:
-* **Asynchronous Background Processing:** Leverages Action Scheduler (or WP-Cron with a safety offset) to process images sequentially without locking up the server or triggering execution timeouts.
+* **Asynchronous Background Processing:** Leverages Action Scheduler (or WP-Cron with a safety offset) to process images sequentially without locking up the server or triggering execution timeouts. If a run is cut short by a server timeout anyway, it is detected and resumed automatically from where it stopped.
 * **Smart Hybrid Engine:** Tries ImageMagick first for premium encoding and seamlessly falls back to GD when necessary, dynamically boosting memory limits to prevent crashes on large files.
 * **Zero Disk I/O Abuse:** Caches the status of all available file variants directly inside the attachment metadata in the database. No endless file system lookups on every single page load.
 * **Modern HTML5 Rewriting:** Utilizes the native `WP_HTML_Tag_Processor` (introduced in WP 6.2) to safely rewrite `<img>` tags into multi-source `<picture>` structures.
@@ -47,10 +47,12 @@ If your theme already uses standard WordPress functions, you do not need to chan
 
     <?php echo wp_get_attachment_image( $attachment_id, 'large' ); ?>
 
-= 2. Using the Helper Function wp_avif_img() =
+= 2. Using the Helper Function firepunch_img() =
 If you need granular control—such as stripping away default WordPress layout classes or easily overriding loading behavior—use the plugin's global helper function:
 
-    <?php echo wp_avif_img( $attachment_id, $size, $attr ); ?>
+    <?php echo firepunch_img( $attachment_id, $size, $attr ); ?>
+
+Since version 2.2.5 the canonical name of this function is `firepunch_img()`. The original name `wp_avif_img()` is still available and behaves identically, so no existing template needs to change: the `wp_` prefix is reserved for WordPress core, and the new name avoids any future collision. Both names accept the same arguments.
 
 * **$attachment_id** (int): The attachment ID of the image (Required).
 * **$size** (string|array): The requested image size ('thumbnail', 'medium', 'large', 'full'). Default: 'full'.
@@ -108,6 +110,54 @@ No. Deactivating the plugin simply removes the frontend filters, returning your 
 
 == Changelog ==
 
+= 2.2.5 =
+
+Behavior changes worth knowing before you update:
+
+* GIF images are no longer converted. Imagick and GD write only the first frame into WebP and AVIF, so inside the picture tag the browser preferred a still image over the animated original and the animation was lost. The plugin has always documented JPG and PNG as its scope, and now the code matches the documentation.
+* AVIF variants are generated at quality 60 instead of 82. The AVIF and JPEG quality scales are not comparable, and 82 sat well past the point where extra bytes stop buying visible quality. Expect noticeably lighter AVIF files. Use the new `firepunch_variant_quality` filter to change it.
+* A generated variant is now kept only when it is genuinely lighter than the source image. On small PNGs, logos, icons and tiny crops a next-gen variant can end up larger than the original, and the browser would still have chosen it, downloading more bytes than doing nothing at all. Such variants are now discarded. This applies to newly generated files only: variants already sitting in your uploads folder are left untouched.
+* The picture tag is no longer injected in the WordPress admin, in REST API responses or in RSS feeds. It is only useful while the theme renders the page, and elsewhere it could break code that expects a single img tag.
+
+Fixes:
+
+* Fixed a race condition that could permanently stop a newly uploaded image from ever receiving a picture tag. If a visitor loaded the image while the background conversion was still running, the frontend could write "no variants available" over the values the background job had just saved, and the result was never checked again.
+* Variants left behind by regenerating thumbnails, or by editing an image from the WordPress editor (crop, rotate), are now removed instead of staying in the uploads folder forever, invisible to both the frontend and the media library.
+* Variants belonging to image edits stored in the attachment backup sizes are now deleted together with the attachment.
+* The metadata filter can no longer stay detached when a conversion fails. With Action Scheduler, which processes a whole batch in a single request, one failure used to disable the picture tag for every remaining image in that batch.
+* The uploads directory containment check is now case insensitive on Windows, where a mismatched drive or folder case could silently disable the entire plugin.
+* Uploads that are not images (archives, audio, video) no longer queue a background job that had nothing to do. PDF previews are still processed.
+* Conversions interrupted by a PHP timeout are now picked up and finished. On shared hosting a background run could be killed halfway through a large image, leaving some sizes without variants and nothing to restart them. The plugin now marks a run as started, and an hourly check re-queues anything that never reached the end, resuming from where it stopped. After three incomplete attempts an image is left alone instead of being retried forever. The scheduled check is removed when you deactivate the plugin.
+* Fixed the markup of the settings page: three section headings were closed with the wrong tag, and the verification steps list sat inside a paragraph, which made the browser drop its intended styling.
+* Fixed the spacing of background jobs during bulk uploads. The queue spaces conversions ten seconds apart, but the value tracking the queue position expired after one hour, so any queue longer than an hour lost its place and every following job piled onto the same moment: exactly the burst the spacing exists to prevent. The queue position now lives as long as the queue itself, and the queue can no longer be pushed more than six hours into the future, so the last images of a large import are not left waiting for days.
+
+Performance:
+
+* The frontend no longer writes to the database while rendering the page. Detecting variants for older media used to run a database update per image inside the visitor's response; those writes now happen after the response has been sent.
+* The memory limit is raised before the primary image library opens the file, instead of only inside the GD fallback, which is exactly where large PNG files were most likely to exhaust the available memory.
+* New `firepunch_variant_image_sizes` filter to restrict which registered image sizes get converted. A typical installation registers 12 to 18 sizes, which means up to about 38 encodings per upload, and most of them never end up in a picture tag. Restricting this list is also the most effective way to avoid timeouts on slower hosting.
+* The per-request cache used while detecting variants for older media is now capped, so a long running process such as `wp media regenerate` cannot grow it without limit.
+
+Developer notes:
+
+* New global function `firepunch_img()`, the correctly prefixed canonical name. `wp_avif_img()` keeps working as an alias, so no template change is required.
+* Conversion failures are now written to the error log when WP_DEBUG is enabled, so "this server cannot produce AVIF" and "the conversion failed" are no longer indistinguishable.
+* The tutorial video on the settings page now loads from the privacy friendly youtube-nocookie.com domain, and only once it scrolls into view.
+* The plugin file now declares "Requires at least: 6.2", matching what readme.txt has always stated, so WordPress warns you before installing on an older release instead of letting the picture tag silently stop working.
+* Removed a dead regular expression HTML parser. `WP_HTML_Tag_Processor` has been part of WordPress core since 6.2, the minimum version this plugin requires, so the fallback branch could never run: about 35 lines of hand written HTML parsing that carried maintenance and review cost for nothing.
+* Release hygiene: .DS_Store files are no longer shipped inside the plugin package, and the deploy workflow pins the release action to a fixed commit.
+
+= 2.2.4 =
+* Extended the path traversal protection to the variant generation routine, so conversions are written only inside the uploads directory.
+* Newly registered image sizes are now detected on existing media instead of being permanently excluded from the picture tag.
+* Faster picture tag rendering: variant lookup for srcset candidates now uses an index instead of rescanning every registered image size for each candidate.
+
+= 2.2.3 =
+* Hardened the path traversal protection used during variant cleanup: the containment check no longer matches sibling directories sharing the uploads prefix, and is now separator and case normalized for Windows hosts.
+* Reduced database writes and disk I/O on the frontend: variant detection for legacy media is now cached per request and persisted only once per attachment, guarded against concurrent duplicate writes on servers with a persistent object cache.
+* Runtime-only metadata changes made by other plugins are no longer written permanently to the database when caching variant availability.
+* Replaced the temporary filter removal with a re-entrancy guard, so the metadata filter can no longer stay detached if a save fails mid-process.
+
 = 2.2.2 =
 * readme.txt fix
 
@@ -134,6 +184,9 @@ No. Deactivating the plugin simply removes the frontend filters, returning your 
 * Initial plugin release.
 
 == Upgrade Notice ==
+
+= 2.2.5 =
+Fixes a race condition that could permanently prevent a freshly uploaded image from getting a picture tag, and conversions killed by a server timeout are now resumed instead of being abandoned. GIFs are no longer converted, so animated GIFs keep animating. AVIF quality moves to 60 and variants heavier than the original are discarded, so expect lighter files. Recommended update.
 
 = 1.2 =
 This update introduces native core WP_HTML_Tag_Processor support, making HTML rewriting exponentially more stable and compatible with third-party plugins. Highly recommended update.
