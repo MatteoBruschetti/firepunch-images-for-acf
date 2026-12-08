@@ -67,6 +67,7 @@ class MB_AVIF_WebP_Optimizer {
 		add_filter( 'wp_get_attachment_image', array( $this, 'filter_attachment_image_html' ), 10, 5 );
 		add_filter( 'the_content', array( $this, 'filter_content_images' ), 13 );
 		add_filter( 'acf_the_content', array( $this, 'filter_content_images' ), 13 );
+		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_content_style' ) );
 		add_action( 'delete_attachment', array( $this, 'cleanup_variants_on_delete' ) );
 
 		add_filter( 'cron_schedules', array( $this, 'cron_intervals' ) );
@@ -1032,6 +1033,13 @@ class MB_AVIF_WebP_Optimizer {
 			&& ( ! did_action( 'wp' ) || ! is_feed() );
 	}
 
+	public function enqueue_content_style() {
+		wp_register_style( 'firepunch-content', false, array(), null );
+		wp_enqueue_style( 'firepunch-content' );
+		// Keep the image itself in the gallery's flex layout, including inside links.
+		wp_add_inline_style( 'firepunch-content', '.wp-block-gallery .firepunch-content-picture,.blocks-gallery-grid .firepunch-content-picture{display:contents}' );
+	}
+
 	/**
 	 * Adds picture markup after WordPress has set responsive image attributes.
 	 * Inspect the whole fragment to keep existing pictures and interactive images intact.
@@ -1085,6 +1093,7 @@ class MB_AVIF_WebP_Optimizer {
 			$image         = substr( $html, $start, $length );
 			$picture       = $this->transform_img_to_picture( $image, $attachment_id );
 			if ( $image !== $picture ) {
+				$picture = substr_replace( $picture, ' class="firepunch-content-picture"', strlen( '<picture' ), 0 );
 				$result .= substr( $html, $offset, $start - $offset ) . $picture;
 				$offset  = $start + $length;
 			}
@@ -1154,7 +1163,11 @@ class MB_AVIF_WebP_Optimizer {
 
 		// Senza srcset l'unico candidato è il src, che può essere un taglio e non
 		// l'originale: va verificato con lo stesso indice, non con le chiavi dell'originale.
-		$candidates = ( is_string( $srcset ) && '' !== $srcset )
+		$has_srcset = is_string( $srcset ) && '' !== $srcset;
+		if ( $has_srcset && null === $this->get_local_basename( $src, $dir_url, $attachment_id ) ) {
+			return $html;
+		}
+		$candidates = $has_srcset
 			? $this->parse_srcset( $srcset )
 			: array(
 				array(

@@ -272,7 +272,7 @@ class FirePunchTest extends TestCase {
 
 		$this->assertSame( 2, substr_count( $result, '<picture' ) );
 		$this->assertStringContainsString( '<picture data-owner="theme"><img', $result );
-		$this->assertStringContainsString( '<a href="/detail"><picture>', $result );
+		$this->assertStringContainsString( '<a href="/detail"><picture class="firepunch-content-picture">', $result );
 		$this->assertStringContainsString( 'alt="Width &gt; height"', $result );
 		$this->assertStringContainsString( '<figcaption>Caption</figcaption>', $result );
 		$this->assertStringContainsString( 'image/webp', $result );
@@ -287,7 +287,7 @@ class FirePunchTest extends TestCase {
 
 		$result = apply_filters( 'the_content', $html );
 
-		$this->assertStringContainsString( '<figure class="wp-block-image"><picture>', $result );
+		$this->assertStringContainsString( '<figure class="wp-block-image"><picture class="firepunch-content-picture">', $result );
 		$this->assertNotEmpty( $this->get_sources( $result )['webp'] );
 		$this->assertNoMissingFiles( $this->get_sources( $result ) );
 	}
@@ -298,7 +298,7 @@ class FirePunchTest extends TestCase {
 
 		$result = apply_filters( 'acf_the_content', '<p>' . $image . '</p>' );
 
-		$this->assertStringContainsString( '<p><picture>', $result );
+		$this->assertStringContainsString( '<p><picture class="firepunch-content-picture">', $result );
 		$this->assertStringContainsString( 'image/webp', $result );
 		$this->assertNoMissingFiles( $this->get_sources( $result ) );
 	}
@@ -315,6 +315,66 @@ class FirePunchTest extends TestCase {
 		$this->assertStringContainsString( 'wp-lightbox-container', $result );
 		$this->assertStringContainsString( 'https://example.net/photo.jpg', $result );
 		$this->assertStringNotContainsString( '<picture', $result );
+	}
+
+	public function test_gutenberg_gallery_preserves_links_captions_and_the_lightbox(): void {
+		require_once __DIR__ . '/fixtures/blocks.php';
+		$first  = $this->create_converted_image();
+		$second = $this->create_converted_image();
+		$third  = $this->create_converted_image();
+		$blocks = firepunch_test_image_blocks( $first, $second, $third );
+		$html   = apply_filters( 'the_content', $blocks['gallery'] );
+
+		$this->assertStringContainsString( '<a href="' . wp_get_attachment_url( $second ) . '"><picture', $html );
+		$this->assertStringContainsString( '>Image caption</figcaption>', $html );
+		$this->assertStringContainsString( '>Gallery caption</figcaption>', $html );
+		$this->assertSame( 2, substr_count( $html, '<picture class="firepunch-content-picture">' ) );
+		$this->assertStringContainsString( 'data-wp-on--click="actions.showLightbox"', $html );
+		$this->assertNoMissingFiles( $this->get_sources( $html ) );
+	}
+
+	public function test_gutenberg_cover_preserves_the_focal_point_and_overlay(): void {
+		require_once __DIR__ . '/fixtures/blocks.php';
+		$id     = $this->create_converted_image();
+		$blocks = firepunch_test_image_blocks( $id, $id, $id );
+		$html   = apply_filters( 'the_content', $blocks['cover'] );
+
+		$this->assertStringContainsString( '</span><picture', $html );
+		$this->assertStringContainsString( 'data-object-position="25% 65%"', $html );
+		$this->assertStringContainsString( 'object-position:25% 65%', $html );
+		$this->assertStringContainsString( 'wp-block-cover__inner-container', $html );
+		$this->assertStringContainsString( '>Cover title</p>', $html );
+		$this->assertNoMissingFiles( $this->get_sources( $html ) );
+	}
+
+	public function test_gutenberg_media_and_text_keeps_its_link_and_mobile_stacking_class(): void {
+		require_once __DIR__ . '/fixtures/blocks.php';
+		$id     = $this->create_converted_image();
+		$blocks = firepunch_test_image_blocks( $id, $id, $id );
+		$html   = apply_filters( 'the_content', $blocks['media_text'] );
+
+		$this->assertStringContainsString( 'has-media-on-the-right is-stacked-on-mobile', $html );
+		$this->assertStringContainsString( '<figure class="wp-block-media-text__media"><a href="' . wp_get_attachment_url( $id ) . '"><picture', $html );
+		$this->assertStringContainsString( '>Media and text copy</p>', $html );
+		$this->assertNoMissingFiles( $this->get_sources( $html ) );
+	}
+
+	public function test_classic_caption_keeps_a_linked_image_and_caption(): void {
+		$id  = $this->create_converted_image();
+		$url = wp_get_attachment_url( $id );
+		$html = apply_filters( 'the_content', '[caption id="attachment_' . $id . '" align="aligncenter" width="1200"]'
+			. '<a href="' . $url . '"><img src="' . $url . '" class="wp-image-' . $id . '" alt="Linked photo"></a> Classic caption[/caption]' );
+
+		$this->assertStringContainsString( '<a href="' . $url . '"><picture', $html );
+		$this->assertStringContainsString( '>Classic caption</', $html );
+		$this->assertNoMissingFiles( $this->get_sources( $html ) );
+	}
+
+	public function test_external_fallback_is_preserved_even_if_its_srcset_is_local(): void {
+		$id   = $this->create_converted_image();
+		$html = '<img src="https://example.net/photo.jpg" class="wp-image-' . $id . '" srcset="' . wp_get_attachment_url( $id ) . ' 1200w" alt="">';
+
+		$this->assertSame( $html, $this->plugin->filter_content_images( $html ) );
 	}
 
 	public function test_crop_without_srcset_never_points_to_a_missing_variant(): void {
