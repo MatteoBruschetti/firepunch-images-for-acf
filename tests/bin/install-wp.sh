@@ -30,8 +30,15 @@ mkdir -p "$DIR"
 DIR="$(cd "$DIR" && pwd)"
 WP="$DIR/wordpress"
 
-# Ricrea soltanto i file dell'installazione, senza rimuovere la directory stessa.
-rm -rf "$WP" "$DIR/download" "$DIR/debug.log"
+# Libera subito i percorsi dell'installazione. Su macOS Finder può riscrivere
+# .DS_Store sotto il vecchio percorso mentre si cancella una cartella aperta.
+PREVIOUS="$(mktemp -d "$DIR/.previous.XXXXXX")"
+trap 'rm -rf "$PREVIOUS"' EXIT
+for path in "$WP" "$DIR/download" "$DIR/debug.log"; do
+	if [ -e "$path" ] || [ -L "$path" ]; then
+		mv "$path" "$PREVIOUS/"
+	fi
+done
 mkdir -p "$DIR/download"
 
 if [ "$WP_VERSION" = "latest" ]; then
