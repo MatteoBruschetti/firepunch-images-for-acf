@@ -197,6 +197,37 @@ class FirePunchTest extends TestCase {
 		}
 	}
 
+	public function test_http_diagnostics_separate_encoder_support_from_the_http_response_and_clean_up(): void {
+		$observed = array();
+		$uploads  = wp_get_upload_dir();
+		$this->add_test_filter( 'pre_http_request', function ( $preempt, $args, $url ) use ( &$observed, $uploads ) {
+			$this->assertStringStartsWith( $uploads['baseurl'] . '/', $url );
+			$this->assertSame( 0, $args['redirection'] );
+			$this->assertLessThanOrEqual( 5, $args['timeout'] );
+			$path = $uploads['basedir'] . substr( $url, strlen( $uploads['baseurl'] ) );
+			$this->assertSame( 'image/' . pathinfo( $path, PATHINFO_EXTENSION ), wp_get_image_mime( $path ) );
+			$observed[] = $path;
+
+			return array(
+				'body'     => file_get_contents( $path ),
+				'response' => array( 'code' => 200 ),
+				'headers'  => array( 'content-type' => 'application/octet-stream', 'cache-control' => 'max-age=300', 'vary' => 'Accept' ),
+			);
+		}, 10, 3 );
+
+		$result = $this->plugin->run_http_test();
+		$this->assertTrue( $result['webp']['supported'] );
+		$this->assertGreaterThan( 0, $result['webp']['encoded'] );
+		$this->assertSame( 200, $result['webp']['http']['status'] );
+		$this->assertSame( 'application/octet-stream', $result['webp']['http']['type'] );
+		$this->assertSame( 'max-age=300', $result['webp']['http']['headers']['cache-control'] );
+		$this->assertFalse( $result['webp']['ok'] );
+		foreach ( $observed as $path ) {
+			$this->assertFileDoesNotExist( $path );
+			$this->assertFileDoesNotExist( substr( $path, 0, strrpos( $path, '.' ) ) );
+		}
+	}
+
 	public function test_webp_variant_uses_plugin_quality(): void {
 		$id   = $this->create_converted_image();
 		$file = get_attached_file( $id );
