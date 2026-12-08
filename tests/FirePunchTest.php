@@ -79,6 +79,43 @@ class FirePunchTest extends TestCase {
 		$this->assertSame( $this->reference_size( $file, 'webp', 40 ), filesize( $file . '.webp' ) );
 	}
 
+	public function test_avif_conversion_does_not_read_discarded_webp(): void {
+		$this->require_avif();
+
+		$uploads = wp_upload_dir();
+		$file    = $uploads['path'] . '/firepunch-' . uniqid() . '.png';
+		$image   = imagecreatetruecolor( 16, 16 );
+		imagefill( $image, 0, 0, imagecolorallocate( $image, 25, 45, 70 ) );
+		imagefilledrectangle( $image, 3, 5, 12, 10, imagecolorallocate( $image, 255, 190, 50 ) );
+		imagepng( $image, $file, 9 );
+
+		$id        = $this->create_image_attachment( $file, 'image/png' );
+		$variants  = array( $file . '.webp', $file . '.avif' );
+		$discarded = array();
+		$this->add_test_filter( 'wp_delete_file', static function ( $path ) use ( $variants, &$discarded ) {
+			if ( in_array( $path, $variants, true ) && filesize( $path ) > 0 ) {
+				$discarded[] = $path;
+			}
+			return $path;
+		} );
+
+		$warnings = array();
+		set_error_handler( static function ( $severity, $message ) use ( &$warnings ) {
+			$warnings[] = $message;
+			return true;
+		}, E_WARNING );
+		try {
+			$this->plugin->process_attachment_variants( $id );
+		} finally {
+			restore_error_handler();
+		}
+
+		$this->assertSame( array(), $warnings );
+		$this->assertEqualsCanonicalizing( $variants, $discarded );
+		$this->assertFileDoesNotExist( $file . '.webp' );
+		$this->assertFileDoesNotExist( $file . '.avif' );
+	}
+
 	public function test_fully_converted_image_gets_every_candidate_in_both_formats(): void {
 		$id   = $this->create_converted_image();
 		$html = wp_get_attachment_image( $id, 'large' );
@@ -241,9 +278,17 @@ class FirePunchTest extends TestCase {
 
 		$this->write_photo( $path, count( $this->attachments ) + 1 );
 
+		$id = $this->create_image_attachment( $path, 'image/jpeg' );
+		$this->plugin->process_attachment_variants( $id );
+		wp_cache_delete( $id, 'post_meta' );
+
+		return $id;
+	}
+
+	private function create_image_attachment( string $path, string $mime_type ): int {
 		$id = wp_insert_attachment(
 			array(
-				'post_mime_type' => 'image/jpeg',
+				'post_mime_type' => $mime_type,
 				'post_title'     => wp_basename( $path ),
 				'post_status'    => 'inherit',
 			),
@@ -253,8 +298,6 @@ class FirePunchTest extends TestCase {
 		$this->attachments[] = $id;
 
 		wp_update_attachment_metadata( $id, wp_generate_attachment_metadata( $id, $path ) );
-		$this->plugin->process_attachment_variants( $id );
-		wp_cache_delete( $id, 'post_meta' );
 
 		return $id;
 	}

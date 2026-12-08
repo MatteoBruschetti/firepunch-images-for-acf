@@ -608,13 +608,24 @@ class MB_AVIF_WebP_Optimizer {
 		$supports_webp = $editor->supports_mime_type( 'image/webp' );
 		$supports_avif = $editor->supports_mime_type( 'image/avif' );
 
+		$webp_missing_after_save = false;
 		// WebP generation con Editor Primario (es. Imagick)
 		if ( $needs_webp && $supports_webp ) {
-			$this->save_variant( $editor, $filepath, $webp_path, 'image/webp', 'WebP' );
+			$webp_missing_after_save = $this->save_variant( $editor, $filepath, $webp_path, 'image/webp', 'WebP' );
 		}
 
 		// AVIF generation con Editor Primario (se lo supporta nativamente)
 		if ( $needs_avif && $supports_avif ) {
+			// Dopo save() l'editor può riferirsi al WebP. Se è stato scartato, GD
+			// tenterebbe di leggerlo mentre imposta la qualità per l'AVIF.
+			if ( $webp_missing_after_save ) {
+				unset( $editor );
+				$editor = wp_get_image_editor( $filepath );
+				if ( is_wp_error( $editor ) ) {
+					return;
+				}
+			}
+
 			$this->save_variant( $editor, $filepath, $avif_path, 'image/avif', 'AVIF' );
 		}
 
@@ -657,7 +668,7 @@ class MB_AVIF_WebP_Optimizer {
 	 * @param string          $variant_path Absolute path of the variant to write.
 	 * @param string          $mime_type    Target mime type.
 	 * @param string          $label        Format label, used in the debug log.
-	 * @return void
+	 * @return bool Whether a successful save left no variant file on disk.
 	 */
 	private function save_variant( $editor, $source_path, $variant_path, $mime_type, $label ) {
 		$quality = $this->get_variant_quality( $mime_type, $source_path );
@@ -674,7 +685,7 @@ class MB_AVIF_WebP_Optimizer {
 			remove_filter( 'wp_editor_set_quality', $force_quality, PHP_INT_MAX );
 		}
 
-		$this->handle_saved_variant( $saved, $variant_path, $source_path, $label );
+		return $this->handle_saved_variant( $saved, $variant_path, $source_path, $label );
 	}
 
 	/**
@@ -772,7 +783,7 @@ class MB_AVIF_WebP_Optimizer {
 	 * @param string         $fallback    Intended variant path.
 	 * @param string         $source_path Absolute path to the source image.
 	 * @param string         $label       Format label, used in the debug log.
-	 * @return void
+	 * @return bool Whether a successful save left no variant file on disk.
 	 */
 	private function handle_saved_variant( $saved, $fallback, $source_path, $label ) {
 		if ( is_wp_error( $saved ) ) {
@@ -791,7 +802,7 @@ class MB_AVIF_WebP_Optimizer {
 				);
 			}
 
-			return;
+			return false;
 		}
 
 		// save() restituisce il path effettivamente scritto dal core, che un filtro
@@ -799,6 +810,7 @@ class MB_AVIF_WebP_Optimizer {
 		$variant_path = ( is_array( $saved ) && ! empty( $saved['path'] ) ) ? $saved['path'] : $fallback;
 
 		$this->keep_only_if_smaller( $variant_path, $source_path );
+		return ! file_exists( $variant_path );
 	}
 
 	/**
