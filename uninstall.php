@@ -10,6 +10,7 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 }
 
 $firepunch_uninstall_site = static function () {
+	global $wpdb;
 	foreach ( array( 'firepunch_process_queue', 'firepunch_wake_queue', 'mb_avif_webp_generate_variants', 'firepunch_recover_stalled_variants' ) as $hook ) {
 		wp_unschedule_hook( $hook );
 		if ( function_exists( 'as_unschedule_all_actions' ) && did_action( 'action_scheduler_init' ) ) {
@@ -21,6 +22,16 @@ $firepunch_uninstall_site = static function () {
 	}
 	delete_option( 'firepunch_library_scan' );
 	delete_option( 'firepunch_settings' );
+	$firepunch_server = get_option( 'firepunch_server_delivery', array() );
+	if ( ! empty( $firepunch_server['dir'] ) && ! is_link( $firepunch_server['dir'] ) ) {
+		$firepunch_marker = $firepunch_server['dir'] . '/.firepunch-server';
+		if ( is_file( $firepunch_marker ) ) {
+			wp_delete_file( $firepunch_marker );
+		}
+	}
+	delete_option( 'firepunch_server_delivery' );
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall all private URL index keys in one operation.
+	$wpdb->query( $wpdb->prepare( "DELETE FROM $wpdb->postmeta WHERE meta_key LIKE %s", $wpdb->esc_like( '_firepunch_url_' ) . '%' ) );
 	delete_transient( 'mb_avif_webp_last_scheduled' );
 };
 

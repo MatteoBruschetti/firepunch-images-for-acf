@@ -190,6 +190,8 @@ class FirePunchTest extends TestCase {
 			$image = '<img src="' . wp_get_attachment_url( $id ) . '" alt="">';
 			$this->assertStringNotContainsString( '<picture', apply_filters( 'the_content', $image ) );
 			$this->assertSame( $image, apply_filters( 'acf_the_content', $image ) );
+			$this->add_test_filter( 'the_content', static fn( $html ) => $html . wp_get_attachment_image( $id ), 10 );
+			$this->assertStringNotContainsString( '<picture', apply_filters( 'the_content', '' ) );
 			$this->assertStringContainsString( '<picture>', wp_get_attachment_image( $id ) );
 		} finally {
 			unregister_setting( 'firepunch', 'firepunch_settings' );
@@ -225,6 +227,39 @@ class FirePunchTest extends TestCase {
 		foreach ( $observed as $path ) {
 			$this->assertFileDoesNotExist( $path );
 			$this->assertFileDoesNotExist( substr( $path, 0, strrpos( $path, '.' ) ) );
+		}
+	}
+
+	public function test_server_accept_requires_explicit_positive_quality_and_respects_priority(): void {
+		$accept = new ReflectionMethod( $this->plugin, 'server_formats' );
+		$this->assertSame( array(), $accept->invoke( $this->plugin, 'image/*;q=1, image/avif;q=0, image/webp;q=0.000' ) );
+		$this->assertSame( array( 'webp' ), $accept->invoke( $this->plugin, 'image/avif;q=0, IMAGE/WEBP; q=1' ) );
+		$this->assertSame( array( 'webp', 'avif' ), $accept->invoke( $this->plugin, 'image/avif;q=0.5, image/webp;q=0.9' ) );
+		$this->assertSame( array( 'avif', 'webp' ), $accept->invoke( $this->plugin, 'image/webp,image/avif' ) );
+		$this->assertSame( array(), $accept->invoke( $this->plugin, 'image/avif;q=bad, image/webp;q=0, image/webp' ) );
+		$this->assertSame( array(), $accept->invoke( $this->plugin, 'image/png, image/avif;q=0.7', 'image/png' ) );
+	}
+
+	public function test_apache_rules_preserve_existing_rules_on_activation_and_rollback(): void {
+		$dir = wp_upload_dir()['path'] . '/firepunch-rules-' . wp_generate_uuid4();
+		wp_mkdir_p( $dir );
+		$path     = $dir . '/.htaccess';
+		$original = "RewriteEngine On\r\nRewriteRule ^private\\.jpg$ - [F,L]";
+		$manage   = new ReflectionMethod( $this->plugin, 'manage_apache_rules' );
+		try {
+			file_put_contents( $path, $original );
+			$this->assertTrue( $manage->invoke( $this->plugin, $dir, '# test rules' ) );
+			$this->assertStringStartsWith( $original . "\n# BEGIN FirePunch Images\n", file_get_contents( $path ) );
+			$this->assertTrue( $manage->invoke( $this->plugin, $dir ) );
+			$this->assertSame( $original, file_get_contents( $path ) );
+
+			$broken = $original . "\n# BEGIN FirePunch Images\n";
+			file_put_contents( $path, $broken );
+			$this->assertFalse( $manage->invoke( $this->plugin, $dir, '# test rules' ) );
+			$this->assertSame( $broken, file_get_contents( $path ) );
+		} finally {
+			wp_delete_file( $path );
+			rmdir( $dir );
 		}
 	}
 
@@ -387,6 +422,9 @@ class FirePunchTest extends TestCase {
 	}
 
 	public function test_post_content_preserves_lightbox_and_non_media_images(): void {
+		if ( ! is_wp_version_compatible( '6.4' ) ) {
+			$this->markTestSkipped( 'Le lightbox native richiedono WordPress 6.4.' );
+		}
 		$id    = $this->create_converted_image();
 		$image = sprintf( '<img src="%s" class="wp-image-%d" alt="">', esc_url( wp_get_attachment_url( $id ) ), $id );
 		$html  = '<!-- wp:image {"id":' . $id . ',"linkDestination":"none","lightbox":{"enabled":true}} -->'
@@ -411,8 +449,12 @@ class FirePunchTest extends TestCase {
 		$this->assertStringContainsString( '<a href="' . wp_get_attachment_url( $second ) . '"><picture', $html );
 		$this->assertStringContainsString( '>Image caption</figcaption>', $html );
 		$this->assertStringContainsString( '>Gallery caption</figcaption>', $html );
-		$this->assertSame( 2, substr_count( $html, '<picture class="firepunch-content-picture">' ) );
-		$this->assertStringContainsString( 'data-wp-on--click="actions.showLightbox"', $html );
+		if ( is_wp_version_compatible( '6.4' ) ) {
+			$this->assertSame( 2, substr_count( $html, '<picture class="firepunch-content-picture">' ) );
+			$this->assertMatchesRegularExpression( '/data-wp-on--click="actions\.(?:core\.image\.)?showLightbox"/', $html );
+		} else {
+			$this->assertSame( 3, substr_count( $html, '<picture class="firepunch-content-picture">' ) );
+		}
 		$this->assertNoMissingFiles( $this->get_sources( $html ) );
 	}
 
@@ -458,6 +500,25 @@ class FirePunchTest extends TestCase {
 		$html = '<img src="https://example.net/photo.jpg" class="wp-image-' . $id . '" srcset="' . wp_get_attachment_url( $id ) . ' 1200w" alt="">';
 
 		$this->assertSame( $html, $this->plugin->filter_content_images( $html ) );
+	}
+
+	public function test_local_fallback_with_a_query_keeps_its_unversioned_srcset(): void {
+		$id   = $this->create_converted_image();
+		$url  = wp_get_attachment_url( $id );
+		$html = '<img src="' . $url . '?v=2" class="wp-image-' . $id . '" srcset="' . $url . ' 1200w" alt="">';
+		$this->assertStringContainsString( '<source srcset="' . $url . '.webp 1200w"', $this->plugin->filter_content_images( $html ) );
+	}
+
+	public function test_verified_server_mode_keeps_the_original_url_for_supported_uploads(): void {
+		$id = $this->create_converted_image();
+		update_option( MB_AVIF_WebP_Optimizer::SERVER_OPTION, array( 'mode' => 'apache' ), false );
+		try {
+			$html = wp_get_attachment_image( $id, 'large' );
+			$this->assertStringNotContainsString( '<picture', $html );
+			$this->assertStringContainsString( ' srcset=', $html );
+		} finally {
+			delete_option( MB_AVIF_WebP_Optimizer::SERVER_OPTION );
+		}
 	}
 
 	public function test_crop_without_srcset_never_points_to_a_missing_variant(): void {
@@ -551,7 +612,7 @@ class FirePunchTest extends TestCase {
 		$id = $this->create_converted_image();
 
 		$to_cdn = static function ( $url ) {
-			return str_replace( '//example.test/', '//cdn.example.test/', $url );
+			return 'https://cdn.example.test' . wp_parse_url( $url, PHP_URL_PATH );
 		};
 
 		$this->add_test_filter(

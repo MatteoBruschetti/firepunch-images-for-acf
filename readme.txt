@@ -4,11 +4,11 @@ Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.3.0
+Stable tag: 2.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Automatic and asynchronous AVIF & WebP image optimization for custom themes and ACF fields using native HTML5 picture tags.
+Automatic AVIF and WebP optimization for WordPress content, ACF fields and custom themes.
 
 == Description ==
 
@@ -30,6 +30,9 @@ https://www.youtube.com/watch?v=oEg8D7W3K1U
 * **Smart Hybrid Engine:** Tries ImageMagick first for premium encoding and seamlessly falls back to GD when necessary, dynamically boosting memory limits to prevent crashes on large files.
 * **Read-only frontend:** FirePunch renders the picture markup directly from the saved variant records.
 * **Modern HTML5 Rewriting:** Utilizes the native `WP_HTML_Tag_Processor` (introduced in WP 6.2) to safely rewrite `<img>` tags into multi-source `<picture>` structures.
+* **Automatic content coverage:** Optimizes eligible Media Library images in Gutenberg, the classic editor and ACF WYSIWYG. Preserves links, captions, existing pictures and native lightboxes.
+* **Conversion controls:** Set WebP and AVIF quality, choose intermediate sizes and switch content optimization on or off under **Settings → FirePunch**.
+* **HTTP diagnostics and optional server delivery:** Verify real AVIF and WebP responses, then optionally serve variants at eligible original JPEG and PNG URLs.
 * **Automatic Cleanup:** When an image is deleted from the media library, all associated AVIF and WebP variants are permanently removed, featuring path traversal protection.
 * **Zero ACF Dependencies:** Built 100% WordPress-native with absolutely no reliance on Advanced Custom Fields, making it perfectly compatible with any custom theme workflow.
 
@@ -99,16 +102,30 @@ WP-CLI can convert media directly, including on sites where WP-Cron is disabled.
 `--missing` is the default. It checks for missing or outdated variants and retries failures. `--all` forces re-encoding. Omit `--ids` to process the entire library. Background conversion requires a running WP-Cron or Action Scheduler runner.
 
 = How do I verify if images are being served in AVIF or WebP? =
-Visit your website's frontend, right-click on an image, and select "Inspect" from your browser developer tools. If you see your original <img> tag wrapped inside a modern <picture> block containing <source type="image/avif"> and <source type="image/webp"> tags, the plugin is working perfectly.
+Under **Settings → FirePunch**, select **Run HTTP self-test**. It creates a temporary upload, encodes it with the same pipeline as the library and reports encoder support, encoding results, HTTP status, Content-Type and cache headers. The site must be able to request its public uploads URL.
+
+On the frontend, inspect the image request in your browser’s Network panel. For picture markup, check the selected variant URL. With server delivery enabled, check the Content-Type of the original URL.
 
 = What happens if my hosting server doesn't support AVIF? =
 No crashes or errors will occur. The plugin performs environment capability checks. If your server environment only supports WebP, it will generate WebP variants exclusively. If the server libraries support neither next-gen format, it will perform a clean fallback to the original JPEG/PNG files.
 
 = Does it automatically process images added via the Gutenberg Block Editor? =
-Currently, this plugin focuses entirely on custom theme architecture, theme templates, and custom meta fields (like ACF). It does not scan or overwrite the textual content inside "the_content" block data, ensuring absolute structural speed and lightweight database performance.
+Yes. The same optimization covers Image, Gallery, image-based Cover and Media & Text blocks, classic content and ACF WYSIWYG fields. FirePunch adds picture markup after WordPress builds the responsive image attributes. Each format is offered only when all candidates in the `srcset` have a registered variant. Existing pictures, external images and core lightboxes retain their markup.
+
+The content switch controls HTML rewriting. Standalone theme calls to `firepunch_img()` and `wp_get_attachment_image()` still work. CSS backgrounds and raw URLs can benefit from optional server delivery when they point to eligible local uploads.
+
+= How are settings changes applied? =
+The defaults are WebP quality 82, AVIF quality 60, all intermediate sizes and content optimization enabled. Full-size images are always considered. The `firepunch_variant_quality` and `firepunch_variant_image_sizes` filters take precedence over the saved values. Quality and size changes restart the library scan and use the persistent background queue.
+
+= How do I enable optional server delivery? =
+Choose a server in **Settings → FirePunch → Server delivery** and select **Verify and apply**. For Apache and LiteSpeed, FirePunch manages its marked block in the uploads directory’s `.htaccess`. For nginx, adapt the displayed snippet to your public uploads location and PHP-FPM address, retain existing access rules, run `nginx -t` and reload nginx before verifying.
+
+Server delivery is for public JPEG and PNG files in a single site’s local uploads root or standard year/month folders. Apache folders with their own `.htaccess` continue to use their existing rules. The mode stays off until the site passes the HTTP checks for negotiation, fallback, freshness and caching. The background queue prepares existing attachments for server delivery after activation. FirePunch retains original URLs for covered images and serves the original whenever it has no verified variant matching the request.
+
+Negotiated responses carry `Vary: Accept` and `Cache-Control: no-store`, including original fallbacks. Configure any CDN or reverse proxy to honor those headers and clear earlier cached responses for the affected URLs. Repeat **Verify and apply** after cache or server changes. Set the mode to **Disabled** to restore direct delivery. The nginx snippet can then be removed from the server configuration.
 
 = Will I lose my converted image files if I deactivate or uninstall the plugin? =
-The AVIF and WebP files stay in uploads. Deactivation pauses conversion and preserves progress for reactivation. Uninstalling removes FirePunch's queue and progress data.
+The AVIF and WebP files stay in uploads. Deactivation pauses conversion, preserves progress and turns off server delivery. Uninstalling removes FirePunch’s settings, queue and URL index.
 
 == Screenshots ==
 
@@ -116,6 +133,12 @@ The AVIF and WebP files stay in uploads. Deactivation pauses conversion and pres
 2. Mirror file variants successfully generated in the background inside the standard WordPress uploads folder.
 
 == Changelog ==
+
+= 2.4.0 =
+* Optimizes eligible Media Library images in Gutenberg, the classic editor and ACF WYSIWYG while preserving links, captions, Gallery crops, existing pictures and native lightboxes.
+* Adds WebP and AVIF quality, size selection and a content switch. The persistent queue applies conversion changes in the background.
+* Adds an on-demand HTTP self-test that reports encoding, status, MIME type and cache headers for both formats.
+* Adds opt-in server delivery for public JPEG and PNG URLs, with reversible Apache/LiteSpeed configuration and a verified nginx setup. Negotiation honors Accept quality values and checks the published variants against the current source.
 
 = 2.3.0 =
 * Converts existing Media Library images in background batches, with progress and retry controls in Settings → FirePunch.

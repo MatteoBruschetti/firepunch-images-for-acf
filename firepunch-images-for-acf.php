@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FirePunch | Instant AVIF & WebP images for Advanced Custom Fields developers
  * Description: Automatic and asynchronous AVIF & WebP image optimization for ACF custom themes.
- * Version:     2.3.0
+ * Version:     2.4.0
  * Author:      Matteo Bruschetti
  * Author URI:  https://matteobruschetti.it
  * License:     GPLv2 or later
@@ -28,16 +28,26 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+require_once __DIR__ . '/includes/trait-firepunch-server-delivery.php';
+
 /**
  * Class MB_AVIF_WebP_Optimizer
  *
  * Handles the conversion queue, frontend HTML rewriting and variant cleanup.
  */
 class MB_AVIF_WebP_Optimizer {
+	use FirePunch_Server_Delivery;
 
+	const VERSION         = '2.4.0';
 	const STATE_META      = '_firepunch';
 	const SCAN_OPTION     = 'firepunch_library_scan';
 	const SETTINGS_OPTION = 'firepunch_settings';
+	const SERVER_OPTION   = 'firepunch_server_delivery';
+	const SERVER_MARKER   = '.firepunch-server';
+	const SERVER_INDEX    = '_firepunch_url_';
+	const APACHE_BEGIN    = '# BEGIN FirePunch Images';
+	const APACHE_END      = '# END FirePunch Images';
+	const PROBE_NAME      = 'firepunch-http-[0-9a-f-]{36}\.png';
 	const WORKER_HOOK     = 'firepunch_process_queue';
 	const ASYNC_HOOK      = 'firepunch_wake_queue';
 	const LEGACY_JOB      = 'mb_avif_webp_generate_variants';
@@ -73,11 +83,13 @@ class MB_AVIF_WebP_Optimizer {
 
 		add_filter( 'cron_schedules', array( $this, 'cron_intervals' ) );
 		add_action( 'init', array( $this, 'ensure_worker_schedule' ) );
+		add_action( 'init', array( $this, 'serve_negotiated_image' ), 0 );
 		add_action( self::WORKER_HOOK, array( $this, 'process_queue' ) );
 		add_action( self::ASYNC_HOOK, array( $this, 'process_queue' ) );
 
 		add_action( 'admin_post_firepunch_convert_library', array( $this, 'start_library_conversion' ) );
 		add_action( 'admin_post_firepunch_http_test', array( $this, 'request_http_test' ) );
+		add_action( 'admin_post_firepunch_server_delivery', array( $this, 'request_server_delivery' ) );
 		add_filter( 'manage_media_columns', array( $this, 'add_media_column' ) );
 		add_action( 'manage_media_custom_column', array( $this, 'render_media_column' ), 10, 2 );
 
@@ -142,7 +154,9 @@ class MB_AVIF_WebP_Optimizer {
 			if ( isset( $full['stamp'] ) ) {
 				$uploads = wp_get_upload_dir();
 				$path    = trailingslashit( $uploads['basedir'] ) . $files['full'];
-				if ( $full['stamp'] !== $this->source_stamp( $path ) ) {
+				if ( $full['stamp'] !== $this->source_stamp( $path )
+					|| ( $this->server_enabled() && ! empty( $full['digest'] ) && $full['digest'] !== $this->file_digest( $path ) )
+				) {
 					$this->enqueue_attachment( $attachment_id, true, $files );
 				}
 			}
@@ -299,6 +313,21 @@ class MB_AVIF_WebP_Optimizer {
 
 	public static function on_deactivate() {
 		self::clear_schedule( array( self::WORKER_HOOK, self::ASYNC_HOOK, self::LEGACY_JOB, self::LEGACY_RECOVERY ) );
+		if ( get_option( self::SERVER_OPTION ) ) {
+			$plugin = self::get_instance();
+			$lock   = $plugin->acquire_lock( 'server' );
+			if ( false !== $lock ) {
+				try {
+					$plugin->stop_server_delivery();
+				} finally {
+					$plugin->release_lock( $lock );
+				}
+			}
+			$server = get_option( self::SERVER_OPTION, array() );
+			if ( ! empty( $server['dir'] ) && is_file( $server['dir'] . '/' . self::SERVER_MARKER ) ) {
+				wp_die( esc_html__( 'Server delivery could not be disabled. Remove .firepunch-server from the uploads directory, then deactivate FirePunch.', 'firepunch-images-for-acf' ) );
+			}
+		}
 	}
 
 	private static function clear_schedule( $hooks ) {
@@ -423,7 +452,9 @@ class MB_AVIF_WebP_Optimizer {
 				$temporary = $current['temporary'] ?? '';
 				$target    = $source . '.' . $format;
 
-				if ( $state['files'][ $file ]['stamp'] !== $this->source_stamp( $source ) ) {
+			if ( $state['files'][ $file ]['stamp'] !== $this->source_stamp( $source )
+				|| ( ! empty( $state['files'][ $file ]['digest'] ) && $state['files'][ $file ]['digest'] !== $this->file_digest( $source ) )
+			) {
 					$state['status']   = 'queued';
 					$state['files']    = array();
 					$state['attempts'] = 0;
@@ -444,6 +475,9 @@ class MB_AVIF_WebP_Optimizer {
 					}
 
 					$state['files'][ $file ][ $format ] = is_int( $result ) ? $result : 0;
+				if ( ! empty( $state['server_verified'] ) && is_int( $result ) && $result > 0 ) {
+					$state['files'][ $file ]['variant_digests'][ $format ] = $this->file_digest( $target );
+				}
 					$state['attempts'] = 1;
 				}
 
@@ -515,6 +549,12 @@ class MB_AVIF_WebP_Optimizer {
 		$state['hash']   = $hash;
 		$state['status'] = 'processing';
 		++$state['attempts'];
+		if ( $this->server_enabled() && empty( $state['server_verified'] ) ) {
+			// A legacy variant can have a fresh mtime without a verified source digest.
+			$state['force']           = true;
+			$state['files']           = array();
+			$state['server_verified'] = true;
+		}
 
 		if ( ! $this->checkpoint( $id, $state ) ) {
 			return;
@@ -555,6 +595,9 @@ class MB_AVIF_WebP_Optimizer {
 					$state['files'][ $file ][ $format ] = 0;
 					continue;
 				}
+				if ( ! empty( $state['server_verified'] ) && ! isset( $state['files'][ $file ]['digest'] ) ) {
+					$state['files'][ $file ]['digest'] = $this->file_digest( $path );
+				}
 
 				$fresh = $this->has_fresh_variant( $path, $target );
 				if ( ! $state['force'] && $fresh ) {
@@ -588,7 +631,15 @@ class MB_AVIF_WebP_Optimizer {
 		unset( $state['prior_hash'], $state['prior_layout'] );
 		$state['force']    = false;
 		$state['attempts'] = 0;
-		$this->checkpoint( $id, $state );
+		if ( $this->checkpoint( $id, $state ) ) {
+			$this->sync_server_index( $id, $state['files'] );
+		}
+	}
+
+	private function file_digest( $path ) {
+		// The file may disappear during conversion or replacement.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		return @hash_file( 'sha256', $path );
 	}
 
 	private function source_stamp( $path ) {
@@ -798,24 +849,35 @@ class MB_AVIF_WebP_Optimizer {
 
 		$uploads = wp_get_upload_dir();
 		$hash    = $this->plan_hash( $this->conversion_plan( $id, $metadata, $uploads ) );
-		if ( $hash !== ( $state['hash'] ?? '' ) || $this->get_source_files( $metadata ) !== ( $state['layout'] ?? array() ) ) {
+		$server = $this->server_enabled();
+		if ( $hash !== ( $state['hash'] ?? '' ) || $this->get_source_files( $metadata ) !== ( $state['layout'] ?? array() )
+			|| ( $server && empty( $state['server_verified'] ) )
+		) {
 			$this->enqueue_attachment( $id, false, array(), $state['revision'] );
 			return;
 		}
 
 		foreach ( $state['files'] as $file => $entry ) {
 			$path = trailingslashit( $uploads['basedir'] ) . $file;
-			if ( $this->source_stamp( $path ) !== $entry['stamp'] ) {
+			if ( $this->source_stamp( $path ) !== $entry['stamp']
+				|| ( $server && ! empty( $entry['digest'] ) && $entry['digest'] !== $this->file_digest( $path ) )
+			) {
 				$this->enqueue_attachment( $id, true, array(), $state['revision'] );
 				return;
 			}
 			foreach ( array( 'webp', 'avif' ) as $format ) {
-				if ( ! empty( $entry[ $format ] ) && ! $this->has_fresh_variant( $path, $path . '.' . $format ) ) {
-					$this->enqueue_attachment( $id, false, array(), $state['revision'] );
-					return;
+				if ( ! empty( $entry[ $format ] ) ) {
+					$target = $path . '.' . $format;
+					if ( ! $this->has_fresh_variant( $path, $target )
+						|| ( $server && ( $entry['variant_digests'][ $format ] ?? '' ) !== $this->file_digest( $target ) )
+					) {
+						$this->enqueue_attachment( $id, $server, array(), $state['revision'] );
+						return;
+					}
 				}
 			}
 		}
+		$this->sync_server_index( $id, $state['files'] ?? array() );
 	}
 
 	public function start_library_conversion() {
@@ -1029,6 +1091,9 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	public function filter_attachment_image_html( $html, $attachment_id, $size, $icon, $attr ) {
+		if ( ( doing_filter( 'the_content' ) || doing_filter( 'acf_the_content' ) ) && ! $this->get_settings()['content'] ) {
+			return $html;
+		}
 		return $this->can_render_pictures() ? $this->transform_img_to_picture( $html, $attachment_id ) : $html;
 	}
 
@@ -1050,7 +1115,7 @@ class MB_AVIF_WebP_Optimizer {
 		if ( ! $this->get_settings()['content'] ) {
 			return;
 		}
-		wp_register_style( 'firepunch-content', false, array(), null );
+		wp_register_style( 'firepunch-content', false, array(), self::VERSION );
 		wp_enqueue_style( 'firepunch-content' );
 		// Keep the image itself in the gallery's flex layout, including inside links.
 		wp_add_inline_style( 'firepunch-content', '.wp-block-gallery .firepunch-content-picture,.blocks-gallery-grid .firepunch-content-picture{display:contents}' );
@@ -1181,7 +1246,7 @@ class MB_AVIF_WebP_Optimizer {
 		// Senza srcset l'unico candidato è il src, che può essere un taglio e non
 		// l'originale: va verificato con lo stesso indice, non con le chiavi dell'originale.
 		$has_srcset = is_string( $srcset ) && '' !== $srcset;
-		if ( $has_srcset && null === $this->get_local_basename( $src, $dir_url, $attachment_id ) ) {
+		if ( $has_srcset && null === $this->get_local_basename( strtok( $src, '?#' ) ?: '', $dir_url, $attachment_id ) ) {
 			return $html;
 		}
 		$candidates = $has_srcset
@@ -1194,6 +1259,9 @@ class MB_AVIF_WebP_Optimizer {
 			);
 
 		if ( empty( $candidates ) ) {
+			return $html;
+		}
+		if ( $this->server_enabled() && $this->server_covers_urls( $src, $candidates ) ) {
 			return $html;
 		}
 
@@ -1518,7 +1586,7 @@ class MB_AVIF_WebP_Optimizer {
 	 * @return bool
 	 */
 	private function is_inside_uploads( $filepath ) {
-		$uploads = wp_upload_dir();
+		$uploads = wp_get_upload_dir();
 
 		if ( ! empty( $uploads['error'] ) ) {
 			return false;
@@ -1618,12 +1686,15 @@ class MB_AVIF_WebP_Optimizer {
 			return;
 		}
 
+		if ( ! $this->restart_library_scan() && function_exists( 'add_settings_error' ) ) {
+			add_settings_error( self::SETTINGS_OPTION, 'firepunch_scan_unavailable', __( 'Settings saved. The uploads directory was unavailable, so the library will be checked on the next scheduled scan.', 'firepunch-images-for-acf' ), 'warning' );
+		}
+	}
+
+	private function restart_library_scan() {
 		$lock = $this->acquire_lock( 'state' );
 		if ( false === $lock ) {
-			if ( function_exists( 'add_settings_error' ) ) {
-				add_settings_error( self::SETTINGS_OPTION, 'firepunch_scan_unavailable', __( 'Settings saved. The uploads directory was unavailable, so the library will be checked on the next scheduled scan.', 'firepunch-images-for-acf' ), 'warning' );
-			}
-			return;
+			return false;
 		}
 		try {
 			wp_cache_delete( self::SCAN_OPTION, 'options' );
@@ -1637,6 +1708,7 @@ class MB_AVIF_WebP_Optimizer {
 			$this->release_lock( $lock );
 		}
 		$this->wake_worker();
+		return true;
 	}
 
 	private function render_settings() {
@@ -1772,7 +1844,7 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	private function verify_admin_post( $action ) {
-		if ( ! current_user_can( 'manage_options' ) || 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		if ( ! current_user_can( 'manage_options' ) || 'POST' !== sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ?? '' ) ) ) {
 			wp_die( esc_html__( 'You do not have permission to perform this action.', 'firepunch-images-for-acf' ), '', array( 'response' => 403 ) );
 		}
 		check_admin_referer( $action );
@@ -1810,9 +1882,9 @@ class MB_AVIF_WebP_Optimizer {
 							<td><?php echo $result['supported'] ? esc_html__( 'Available', 'firepunch-images-for-acf' ) : esc_html__( 'Unavailable', 'firepunch-images-for-acf' ); ?></td>
 							<td><?php echo esc_html( is_wp_error( $result['encoded'] ) ? $result['encoded']->get_error_message() : ( $result['encoded'] ? size_format( $result['encoded'] ) : __( 'No variant produced', 'firepunch-images-for-acf' ) ) ); ?></td>
 							<td><?php echo esc_html( is_wp_error( $http ) ? $http->get_error_message() : ( $http['status'] ?? '—' ) ); ?></td>
-							<td><?php echo esc_html( $http['type'] ?? '—' ); ?></td>
+							<td><?php echo esc_html( is_array( $http ) ? $http['type'] : '—' ); ?></td>
 							<td>
-								<?php foreach ( $http['headers'] ?? array() as $name => $value ) : ?>
+								<?php foreach ( is_array( $http ) ? $http['headers'] : array() as $name => $value ) : ?>
 									<code><?php echo esc_html( $name . ': ' . $value ); ?></code><br>
 								<?php endforeach; ?>
 							</td>
@@ -1928,12 +2000,8 @@ class MB_AVIF_WebP_Optimizer {
 			$server_provider = 'cPanel (Custom VPS / Dedicated)';
 		}
 
-		// Final Synthesis Status
-		// Stessa logica di generate_variants_for_file(): con Imagick attivo è lui l'editor
-		// primario e produce il WebP, mentre l'AVIF può arrivare anche da GD (motore
-		// ibrido). Solo senza Imagick GD fa entrambi i formati.
-		$supports_webp = $imagick_active ? $imagick_webp : $gd_webp;
-		$supports_avif = $imagick_active ? ( $imagick_avif || $gd_avif ) : $gd_avif;
+		$supports_webp = wp_image_editor_supports( array( 'mime_type' => 'image/webp' ) );
+		$supports_avif = wp_image_editor_supports( array( 'mime_type' => 'image/avif' ) );
 
 		if ( $supports_webp && $supports_avif ) {
 			$summary_title = __( 'Advanced Optimization (Full)', 'firepunch-images-for-acf' );
@@ -1955,6 +2023,7 @@ class MB_AVIF_WebP_Optimizer {
 			<h1><?php esc_html_e( '🔥 FirePunch Diagnostics', 'firepunch-images-for-acf' ); ?></h1>
 			<?php $this->render_settings(); ?>
 			<?php $this->render_http_test(); ?>
+			<?php $this->render_server_delivery(); ?>
 			
 			<div class="card" style="max-width: 1080px; margin-top: 24px; border-radius: 16px;">
 				<h2 class="title" style="margin-top: 8px;"><?php esc_html_e( 'ℹ️ System Requirements', 'firepunch-images-for-acf' ); ?></h2>
