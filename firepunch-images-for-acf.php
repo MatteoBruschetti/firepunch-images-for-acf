@@ -65,6 +65,8 @@ class MB_AVIF_WebP_Optimizer {
 		add_filter( 'wp_generate_attachment_metadata', array( $this, 'generate_variants_on_upload' ), 10, 2 );
 		add_filter( 'wp_update_attachment_metadata', array( $this, 'handle_metadata_update' ), 10, 2 );
 		add_filter( 'wp_get_attachment_image', array( $this, 'filter_attachment_image_html' ), 10, 5 );
+		add_filter( 'the_content', array( $this, 'filter_content_images' ), 13 );
+		add_filter( 'acf_the_content', array( $this, 'filter_content_images' ), 13 );
 		add_action( 'delete_attachment', array( $this, 'cleanup_variants_on_delete' ) );
 
 		add_filter( 'cron_schedules', array( $this, 'cron_intervals' ) );
@@ -1013,6 +1015,10 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	public function filter_attachment_image_html( $html, $attachment_id, $size, $icon, $attr ) {
+		return $this->can_render_pictures() ? $this->transform_img_to_picture( $html, $attachment_id ) : $html;
+	}
+
+	private function can_render_pictures() {
 		// Il wrapper <picture> serve al rendering del tema. Altrove è inutile o dannoso:
 		// in wp-admin (libreria media, meta box) e nelle risposte REST del block editor
 		// molti consumatori si aspettano un singolo <img> e ne fanno il parsing come
@@ -1021,11 +1027,70 @@ class MB_AVIF_WebP_Optimizer {
 		// che la query sia stata eseguita emette un avviso _doing_it_wrong().
 		// Le richieste admin-ajax.php restano incluse: "carica altri", filtri e infinite
 		// scroll del tema passano da lì e renderizzano markup del frontend.
-		if ( ( is_admin() && ! wp_doing_ajax() ) || wp_is_json_request() || ( did_action( 'wp' ) && is_feed() ) ) {
+		return ( ! is_admin() || wp_doing_ajax() )
+			&& ! wp_is_json_request()
+			&& ( ! did_action( 'wp' ) || ! is_feed() );
+	}
+
+	/**
+	 * Adds picture markup after WordPress has set responsive image attributes.
+	 * Inspect the whole fragment to keep existing pictures and interactive images intact.
+	 */
+	public function filter_content_images( $html ) {
+		if ( ! is_string( $html ) || false === stripos( $html, '<img' ) || ! $this->can_render_pictures()
+			|| ! class_exists( 'WP_HTML_Tag_Processor' )
+		) {
 			return $html;
 		}
 
-		return $this->transform_img_to_picture( $html, $attachment_id );
+		$tags = new class( $html ) extends WP_HTML_Tag_Processor {
+			/** @return array{int, int}|null The start and byte length of the current tag. */
+			public function current_image_range() {
+				// Reuse a single bookmark, including on WordPress 6.2.
+				if ( ! $this->set_bookmark( 'firepunch-image' ) || ! isset( $this->bookmarks['firepunch-image'] ) ) {
+					return null;
+				}
+				$span = $this->bookmarks['firepunch-image'];
+				// Older WordPress versions store the offset of the closing > byte.
+				return array( $span->start, $span->length ?? ( $span->end - $span->start + 1 ) );
+			}
+		};
+
+		$protected = array( 'PICTURE' => 0, 'TEMPLATE' => 0, 'NOSCRIPT' => 0 );
+		$result    = '';
+		$offset    = 0;
+
+		while ( $tags->next_tag( array( 'tag_closers' => 'visit' ) ) ) {
+			$tag = $tags->get_tag();
+			if ( isset( $protected[ $tag ] ) ) {
+				$protected[ $tag ] = $tags->is_tag_closer() ? max( 0, $protected[ $tag ] - 1 ) : $protected[ $tag ] + 1;
+				continue;
+			}
+
+			// WordPress attaches lightbox behavior directly to the image.
+			if ( 'IMG' !== $tag || $tags->is_tag_closer() || array_sum( $protected )
+				|| null !== $tags->get_attribute( 'data-wp-on--click' )
+			) {
+				continue;
+			}
+
+			$range = $tags->current_image_range();
+			if ( ! $range ) {
+				continue;
+			}
+
+			list( $start, $length ) = $range;
+			$classes       = (string) $tags->get_attribute( 'class' );
+			$attachment_id = preg_match( '/(?:^|\s)wp-image-([0-9]+)(?=\s|$)/i', $classes, $match ) ? absint( $match[1] ) : 0;
+			$image         = substr( $html, $start, $length );
+			$picture       = $this->transform_img_to_picture( $image, $attachment_id );
+			if ( $image !== $picture ) {
+				$result .= substr( $html, $offset, $start - $offset ) . $picture;
+				$offset  = $start + $length;
+			}
+		}
+
+		return $result . substr( $html, $offset );
 	}
 
 	/**

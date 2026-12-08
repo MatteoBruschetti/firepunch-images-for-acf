@@ -262,6 +262,61 @@ class FirePunchTest extends TestCase {
 		$this->assertNoMissingFiles( $sources );
 	}
 
+	public function test_post_content_optimizes_images_outside_existing_pictures(): void {
+		$id    = $this->create_converted_image();
+		$image = sprintf( '<img src="%s" class="wp-image-%d" alt="Width &gt; height">', esc_url( wp_get_attachment_url( $id ) ), $id );
+		$html  = '<picture data-owner="theme">' . $image . '</picture>'
+			. '<figure><a href="/detail">' . $image . '</a><figcaption>Caption</figcaption></figure>';
+
+		$result = apply_filters( 'the_content', $html );
+
+		$this->assertSame( 2, substr_count( $result, '<picture' ) );
+		$this->assertStringContainsString( '<picture data-owner="theme"><img', $result );
+		$this->assertStringContainsString( '<a href="/detail"><picture>', $result );
+		$this->assertStringContainsString( 'alt="Width &gt; height"', $result );
+		$this->assertStringContainsString( '<figcaption>Caption</figcaption>', $result );
+		$this->assertStringContainsString( 'image/webp', $result );
+		$this->assertNoMissingFiles( $this->get_sources( $result ) );
+	}
+
+	public function test_image_block_uses_variants_in_post_content(): void {
+		$id    = $this->create_converted_image();
+		$image = sprintf( '<img src="%s" class="wp-image-%d" alt="">', esc_url( wp_get_attachment_url( $id ) ), $id );
+		$html  = '<!-- wp:image {"id":' . $id . ',"linkDestination":"none"} -->'
+			. '<figure class="wp-block-image">' . $image . '</figure><!-- /wp:image -->';
+
+		$result = apply_filters( 'the_content', $html );
+
+		$this->assertStringContainsString( '<figure class="wp-block-image"><picture>', $result );
+		$this->assertNotEmpty( $this->get_sources( $result )['webp'] );
+		$this->assertNoMissingFiles( $this->get_sources( $result ) );
+	}
+
+	public function test_acf_content_optimizes_a_library_image_without_an_image_class(): void {
+		$id    = $this->create_converted_image();
+		$image = sprintf( '<img src="%s" alt="Local image">', esc_url( wp_get_attachment_url( $id ) ) );
+
+		$result = apply_filters( 'acf_the_content', '<p>' . $image . '</p>' );
+
+		$this->assertStringContainsString( '<p><picture>', $result );
+		$this->assertStringContainsString( 'image/webp', $result );
+		$this->assertNoMissingFiles( $this->get_sources( $result ) );
+	}
+
+	public function test_post_content_preserves_lightbox_and_non_media_images(): void {
+		$id    = $this->create_converted_image();
+		$image = sprintf( '<img src="%s" class="wp-image-%d" alt="">', esc_url( wp_get_attachment_url( $id ) ), $id );
+		$html  = '<!-- wp:image {"id":' . $id . ',"linkDestination":"none","lightbox":{"enabled":true}} -->'
+			. '<figure class="wp-block-image">' . $image . '</figure><!-- /wp:image -->'
+			. '<p><img src="https://example.net/photo.jpg" alt="Remote image"></p>';
+
+		$result = apply_filters( 'the_content', $html );
+
+		$this->assertStringContainsString( 'wp-lightbox-container', $result );
+		$this->assertStringContainsString( 'https://example.net/photo.jpg', $result );
+		$this->assertStringNotContainsString( '<picture', $result );
+	}
+
 	public function test_crop_without_srcset_never_points_to_a_missing_variant(): void {
 		// La thumbnail 150x150 ha proporzioni uniche, quindi niente srcset: il src è il
 		// taglio stesso, e la sua variante manca perché esclusa dalla conversione.
