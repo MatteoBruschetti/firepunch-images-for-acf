@@ -145,6 +145,58 @@ class FirePunchTest extends TestCase {
 		$this->assertSame( 'done', get_post_meta( $id, '_firepunch', true )['status'] );
 	}
 
+	public function test_saved_settings_replan_the_library_in_background(): void {
+		$id       = $this->create_converted_image();
+		$source   = get_attached_file( $id );
+		$previous = get_post_meta( $id, MB_AVIF_WebP_Optimizer::STATE_META, true );
+		$scan     = get_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION );
+		update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, array( 'after' => $id, 'next' => time() + DAY_IN_SECONDS, 'manual' => false ) );
+
+		try {
+			$this->plugin->register_settings();
+			update_option( 'firepunch_settings', array( 'webp' => '42', 'avif' => '30', 'sizes' => array( 'medium' ), 'content' => '1' ) );
+			$this->assertSame( $previous, get_post_meta( $id, MB_AVIF_WebP_Optimizer::STATE_META, true ) );
+			$this->assertSame( 0, get_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION )['after'] );
+
+			$this->plugin->process_queue();
+			$state = get_post_meta( $id, MB_AVIF_WebP_Optimizer::STATE_META, true );
+			$this->assertNotSame( $previous['hash'], $state['hash'] );
+			$this->assertCount( 2, $state['files'] );
+			clearstatcache( true, $source . '.webp' );
+			$this->assertSame( $this->reference_size( $source, 'webp', 42 ), filesize( $source . '.webp' ) );
+		} finally {
+			unregister_setting( 'firepunch', 'firepunch_settings' );
+			delete_option( 'firepunch_settings' );
+			update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, $scan );
+		}
+	}
+
+	public function test_settings_reject_invalid_values_and_switch_off_content_only(): void {
+		$id = $this->create_converted_image();
+		try {
+			$this->plugin->register_settings();
+			$settings = array( 'webp' => 82, 'avif' => 60, 'sizes' => null, 'content' => false );
+			update_option( 'firepunch_settings', array( 'webp' => '82', 'avif' => '60', 'all_sizes' => '1' ) );
+			$this->assertSame( $settings, get_option( 'firepunch_settings' ) );
+			foreach ( array(
+				array( 'webp' => '101' ),
+				array( 'avif' => array( 60 ) ),
+				array( 'sizes' => array( '../thumbnail' ), 'all_sizes' => '0' ),
+			) as $invalid ) {
+				update_option( 'firepunch_settings', $invalid + array( 'webp' => '75', 'avif' => '50' ) );
+				$this->assertSame( $settings, get_option( 'firepunch_settings' ) );
+			}
+
+			$image = '<img src="' . wp_get_attachment_url( $id ) . '" alt="">';
+			$this->assertStringNotContainsString( '<picture', apply_filters( 'the_content', $image ) );
+			$this->assertSame( $image, apply_filters( 'acf_the_content', $image ) );
+			$this->assertStringContainsString( '<picture>', wp_get_attachment_image( $id ) );
+		} finally {
+			unregister_setting( 'firepunch', 'firepunch_settings' );
+			delete_option( 'firepunch_settings' );
+		}
+	}
+
 	public function test_webp_variant_uses_plugin_quality(): void {
 		$id   = $this->create_converted_image();
 		$file = get_attached_file( $id );

@@ -20,6 +20,7 @@ $firepunch_uninstall_site = static function () {
 		delete_post_meta_by_key( $key );
 	}
 	delete_option( 'firepunch_library_scan' );
+	delete_option( 'firepunch_settings' );
 	delete_transient( 'mb_avif_webp_last_scheduled' );
 };
 

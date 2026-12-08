@@ -37,6 +37,7 @@ class MB_AVIF_WebP_Optimizer {
 
 	const STATE_META      = '_firepunch';
 	const SCAN_OPTION     = 'firepunch_library_scan';
+	const SETTINGS_OPTION = 'firepunch_settings';
 	const WORKER_HOOK     = 'firepunch_process_queue';
 	const ASYNC_HOOK      = 'firepunch_wake_queue';
 	const LEGACY_JOB      = 'mb_avif_webp_generate_variants';
@@ -81,6 +82,9 @@ class MB_AVIF_WebP_Optimizer {
 
 		// Diagnostic page hook
 		add_action( 'admin_menu', array( $this, 'add_diagnostic_page' ) );
+		add_action( 'admin_init', array( $this, 'register_settings' ) );
+		add_action( 'add_option_' . self::SETTINGS_OPTION, array( $this, 'schedule_initial_settings' ), 10, 2 );
+		add_action( 'update_option_' . self::SETTINGS_OPTION, array( $this, 'schedule_changed_settings' ), 10, 2 );
 
 		// Quick link to settings on the plugins page
 		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'add_plugin_action_links' ) );
@@ -358,6 +362,10 @@ class MB_AVIF_WebP_Optimizer {
 	 * filters that choose sizes or set quality per source file.
 	 */
 	private function conversion_plan( $id, $metadata, $uploads ) {
+		$settings  = $this->get_settings();
+		$available = array_keys( (array) ( $metadata['sizes'] ?? array() ) );
+		$selected  = null === $settings['sizes'] ? $available : array_values( array_intersect( $available, $settings['sizes'] ) );
+
 		/**
 		 * Filters the registered sizes that receive variants. The full size is always considered.
 		 *
@@ -365,7 +373,7 @@ class MB_AVIF_WebP_Optimizer {
 		 * @param int      $id Attachment ID.
 		 * @param array    $metadata Attachment metadata.
 		 */
-		$selected = (array) apply_filters( 'firepunch_variant_image_sizes', array_keys( (array) ( $metadata['sizes'] ?? array() ) ), $id, $metadata );
+		$selected = (array) apply_filters( 'firepunch_variant_image_sizes', $selected, $id, $metadata );
 		$plan     = array();
 
 		foreach ( $this->get_source_files( $metadata ) as $size => $file ) {
@@ -751,9 +759,12 @@ class MB_AVIF_WebP_Optimizer {
 		}
 
 		$complete = ! $ids || ( count( $ids ) < 25 && $after === (int) end( $ids ) );
-		$next     = $complete
-			? array( 'after' => 0, 'next' => time() + DAY_IN_SECONDS, 'manual' => false )
-			: array( 'after' => $after, 'next' => 0, 'manual' => $scan['manual'] );
+		$next     = array_merge(
+			$scan,
+			$complete
+				? array( 'after' => 0, 'next' => time() + DAY_IN_SECONDS, 'manual' => false )
+				: array( 'after' => $after, 'next' => 0 )
+		);
 
 		$lock = $this->acquire_lock( 'state' );
 		if ( false !== $lock ) {
@@ -994,7 +1005,8 @@ class MB_AVIF_WebP_Optimizer {
 		// un buon compromesso per WebP, mentre per AVIF è ben oltre il ginocchio della
 		// curva e produce spesso file più pesanti dell'originale, che
 		// keep_only_if_smaller() finirebbe per scartare.
-		$default = ( 'image/avif' === $mime_type ) ? 60 : 82;
+		$settings = $this->get_settings();
+		$default  = $settings[ 'image/avif' === $mime_type ? 'avif' : 'webp' ];
 
 		/**
 		 * Filters the compression quality used for a generated next-gen variant.
@@ -1034,6 +1046,9 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	public function enqueue_content_style() {
+		if ( ! $this->get_settings()['content'] ) {
+			return;
+		}
 		wp_register_style( 'firepunch-content', false, array(), null );
 		wp_enqueue_style( 'firepunch-content' );
 		// Keep the image itself in the gallery's flex layout, including inside links.
@@ -1046,6 +1061,7 @@ class MB_AVIF_WebP_Optimizer {
 	 */
 	public function filter_content_images( $html ) {
 		if ( ! is_string( $html ) || false === stripos( $html, '<img' ) || ! $this->can_render_pictures()
+			|| ! $this->get_settings()['content']
 			|| ! class_exists( 'WP_HTML_Tag_Processor' )
 		) {
 			return $html;
@@ -1556,6 +1572,106 @@ class MB_AVIF_WebP_Optimizer {
 		}
 	}
 
+	private function get_settings() {
+		return (array) get_option( self::SETTINGS_OPTION, array() ) + array(
+			'webp'    => 82,
+			'avif'    => 60,
+			'sizes'   => null,
+			'content' => true,
+		);
+	}
+
+	public function register_settings() {
+		register_setting( 'firepunch', self::SETTINGS_OPTION, array( 'sanitize_callback' => array( $this, 'sanitize_settings' ) ) );
+	}
+
+	public function sanitize_settings( $input ) {
+		$input = is_array( $input ) ? $input : array();
+		// update_option() may sanitize twice when the option is first created.
+		$all_sizes = '1' === ( $input['all_sizes'] ?? '' ) || ( array_key_exists( 'sizes', $input ) && null === $input['sizes'] );
+		$sizes     = $input['sizes'] ?? array();
+		$content   = $input['content'] ?? false;
+		$webp      = filter_var( $input['webp'] ?? null, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1, 'max_range' => 100 ) ) );
+		$avif      = filter_var( $input['avif'] ?? null, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1, 'max_range' => 100 ) ) );
+
+		$valid_sizes = is_array( $sizes ) && ! array_filter( $sizes, static fn( $size ) => ! is_string( $size ) || ! in_array( $size, get_intermediate_image_sizes(), true ) );
+		if ( ! $webp || ! $avif || ! $valid_sizes || ! in_array( $content, array( true, false, '1' ), true )
+			|| ! in_array( $input['all_sizes'] ?? '0', array( '0', '1' ), true )
+		) {
+			add_settings_error( self::SETTINGS_OPTION, 'firepunch_invalid_settings', __( 'Enter whole-number qualities from 1 to 100 and select registered image sizes.', 'firepunch-images-for-acf' ) );
+			return $this->get_settings();
+		}
+
+		$sizes = array_values( array_unique( $sizes ) );
+		sort( $sizes );
+		return array( 'webp' => $webp, 'avif' => $avif, 'sizes' => $all_sizes ? null : $sizes, 'content' => (bool) $content );
+	}
+
+	public function schedule_initial_settings( $option, $settings ) {
+		$this->schedule_changed_settings( array( 'webp' => 82, 'avif' => 60, 'sizes' => null ), $settings );
+	}
+
+	public function schedule_changed_settings( $previous, $settings ) {
+		$conversion_keys = array( 'webp' => true, 'avif' => true, 'sizes' => true );
+		if ( array_intersect_key( $previous, $conversion_keys ) === array_intersect_key( $settings, $conversion_keys ) ) {
+			return;
+		}
+
+		$lock = $this->acquire_lock( 'state' );
+		if ( false === $lock ) {
+			if ( function_exists( 'add_settings_error' ) ) {
+				add_settings_error( self::SETTINGS_OPTION, 'firepunch_scan_unavailable', __( 'Settings saved. The uploads directory was unavailable, so the library will be checked on the next scheduled scan.', 'firepunch-images-for-acf' ), 'warning' );
+			}
+			return;
+		}
+		try {
+			wp_cache_delete( self::SCAN_OPTION, 'options' );
+			$scan = get_option( self::SCAN_OPTION );
+			update_option(
+				self::SCAN_OPTION,
+				array( 'after' => 0, 'next' => 0, 'manual' => ! empty( $scan['manual'] ), 'revision' => wp_generate_uuid4() ),
+				false
+			);
+		} finally {
+			$this->release_lock( $lock );
+		}
+		$this->wake_worker();
+	}
+
+	private function render_settings() {
+		$settings = $this->get_settings();
+		?>
+		<div class="card" style="max-width: 1080px;">
+			<h2><?php esc_html_e( 'Conversion settings', 'firepunch-images-for-acf' ); ?></h2>
+			<?php settings_errors( self::SETTINGS_OPTION ); ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'options.php' ) ); ?>">
+				<?php settings_fields( 'firepunch' ); ?>
+				<p><label for="firepunch-webp"><?php esc_html_e( 'WebP quality', 'firepunch-images-for-acf' ); ?></label>
+					<input type="number" id="firepunch-webp" name="firepunch_settings[webp]" min="1" max="100" required value="<?php echo esc_attr( $settings['webp'] ); ?>"></p>
+				<p><label for="firepunch-avif"><?php esc_html_e( 'AVIF quality', 'firepunch-images-for-acf' ); ?></label>
+					<input type="number" id="firepunch-avif" name="firepunch_settings[avif]" min="1" max="100" required value="<?php echo esc_attr( $settings['avif'] ); ?>"></p>
+				<fieldset>
+					<legend><?php esc_html_e( 'Image sizes', 'firepunch-images-for-acf' ); ?></legend>
+					<p><?php esc_html_e( 'The full size is always considered. Clear the first checkbox to use the selection below.', 'firepunch-images-for-acf' ); ?></p>
+					<p><label><input type="checkbox" name="firepunch_settings[all_sizes]" value="1" <?php checked( null === $settings['sizes'] ); ?>>
+						<?php esc_html_e( 'All registered sizes, including new ones', 'firepunch-images-for-acf' ); ?></label></p>
+					<?php foreach ( get_intermediate_image_sizes() as $size ) : ?>
+						<label style="display:inline-block;margin-right:1em;">
+							<input type="checkbox" name="firepunch_settings[sizes][]" value="<?php echo esc_attr( $size ); ?>"
+								<?php checked( in_array( $size, (array) $settings['sizes'], true ) ); ?>>
+							<?php echo esc_html( $size ); ?>
+						</label>
+					<?php endforeach; ?>
+				</fieldset>
+				<p><label><input type="checkbox" name="firepunch_settings[content]" value="1" <?php checked( $settings['content'] ); ?>>
+					<?php esc_html_e( 'Optimize images in post content and ACF WYSIWYG fields', 'firepunch-images-for-acf' ); ?></label></p>
+				<p><?php esc_html_e( 'Quality and size changes are applied to the library in the background. Developer filters take precedence.', 'firepunch-images-for-acf' ); ?></p>
+				<?php submit_button(); ?>
+			</form>
+		</div>
+		<?php
+	}
+
 	/**
 	 * Add a diagnostic page under the Settings menu.
 	 */
@@ -1683,6 +1799,7 @@ class MB_AVIF_WebP_Optimizer {
 		?>
 		<div class="wrap">
 			<h1><?php esc_html_e( '🔥 FirePunch Diagnostics', 'firepunch-images-for-acf' ); ?></h1>
+			<?php $this->render_settings(); ?>
 			
 			<div class="card" style="max-width: 1080px; margin-top: 24px; border-radius: 16px;">
 				<h2 class="title" style="margin-top: 8px;"><?php esc_html_e( 'ℹ️ System Requirements', 'firepunch-images-for-acf' ); ?></h2>

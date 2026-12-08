@@ -19,6 +19,7 @@ if ( ! file_exists( $firepunch_wp ) ) {
 require $firepunch_wp;
 require_once ABSPATH . 'wp-admin/includes/image.php';
 require_once ABSPATH . 'wp-admin/includes/image-edit.php';
+require_once ABSPATH . 'wp-admin/includes/template.php';
 
 // Il core carica le classi degli editor solo dentro wp_get_image_editor(): i test le
 // usano prima, per verificare il supporto dei formati.
