@@ -1,8 +1,8 @@
-=== FirePunch | Instant AVIF & WebP images for ACF developers ===
+=== FirePunch | Instant AVIF & WebP images for Advanced Custom Fields developers ===
 Contributors: matteobruschetti
 Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
-Tested up to: 7.0
+Tested up to: 7.1
 Requires PHP: 8.1
 Stable tag: 2.2.6
 License: GPLv2 or later
@@ -214,7 +214,7 @@ Developer notes:
 Fixes cases in which the picture tag showed a broken image (crops without srcset, images edited in the WordPress editor, CDN and offload URLs), applies the announced AVIF quality for real, and converts edited and replaced images again. Recommended update.
 
 = 2.2.5 =
-Fixes a race condition that could permanently prevent a freshly uploaded image from getting a picture tag, and conversions killed by a server timeout are now resumed instead of being abandoned. GIFs are no longer converted, so animated GIFs keep animating. AVIF quality moves to 60 and variants heavier than the original are discarded, so expect lighter files. Recommended update.
+Fixes a race that could leave new uploads without a picture tag and resumes conversions after timeouts. GIFs are excluded from conversion to preserve animation. Variants larger than the original are discarded. Recommended update.
 
 = 1.2 =
 This update introduces native core WP_HTML_Tag_Processor support, making HTML rewriting exponentially more stable and compatible with third-party plugins. Highly recommended update.
