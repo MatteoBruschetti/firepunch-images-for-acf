@@ -1,5 +1,7 @@
 .DS_Store
 
-# WordPress usa e getta creato da tests/bin/install-wp.sh
+# Installazioni locali di WordPress per test e demo
 /.wp-test/
+/.wp-demo/
 /.phpunit.result.cache
+/.claude/settings.local.json

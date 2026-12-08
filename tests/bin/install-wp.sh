@@ -5,6 +5,7 @@
 #
 # Uso: tests/bin/install-wp.sh [versione-wordpress]   (default: latest)
 # La cartella di destinazione è .wp-test/ nella root del plugin, o $WP_TEST_DIR.
+# WP_TEST_URL imposta l'indirizzo di WordPress (default: http://example.test).
 
 set -euo pipefail
 
@@ -13,9 +14,24 @@ SQLITE_VERSION="3.2.0"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DIR="${WP_TEST_DIR:-$ROOT/.wp-test}"
+SITE_URL="${WP_TEST_URL:-http://example.test}"
+
+# Genera un letterale PHP sicuro per il server simulato da riga di comando.
+CLI_URL=$(php -r '
+	$url = parse_url( $argv[1] );
+	if ( empty( $url["host"] ) || ! in_array( $url["scheme"] ?? "", array( "http", "https" ), true ) ) {
+		fwrite( STDERR, "WP_TEST_URL deve essere un URL HTTP o HTTPS assoluto.\n" );
+		exit( 1 );
+	}
+	echo var_export( $url, true );
+' "$SITE_URL")
+
+mkdir -p "$DIR"
+DIR="$(cd "$DIR" && pwd)"
 WP="$DIR/wordpress"
 
-rm -rf "$DIR"
+# Ricrea soltanto i file dell'installazione, senza rimuovere la directory stessa.
+rm -rf "$WP" "$DIR/download" "$DIR/debug.log"
 mkdir -p "$DIR/download"
 
 if [ "$WP_VERSION" = "latest" ]; then
@@ -36,7 +52,8 @@ sed -e "s#{SQLITE_IMPLEMENTATION_FOLDER_PATH}#$SQLITE_DIR#g" \
 	-e "s#{SQLITE_PLUGIN}#sqlite-database-integration/load.php#g" \
 	"$SQLITE_DIR/db.copy" > "$WP/wp-content/db.php"
 
-cat > "$WP/wp-config.php" <<'PHP'
+{
+cat <<'PHP'
 <?php
 define( 'DB_NAME', 'wordpress' );
 define( 'DB_USER', '' );
@@ -54,9 +71,14 @@ define( 'WP_DEBUG_LOG', dirname( __DIR__ ) . '/debug.log' );
 define( 'WP_DEBUG_DISPLAY', false );
 define( 'DISABLE_WP_CRON', true );
 
-$_SERVER['HTTP_HOST']   = 'example.test';
-$_SERVER['SERVER_NAME'] = 'example.test';
-$_SERVER['REQUEST_URI'] = '/';
+if ( PHP_SAPI === 'cli' ) {
+PHP
+printf '\t$cli_url = %s;\n' "$CLI_URL"
+cat <<'PHP'
+	$_SERVER['HTTP_HOST']   = $cli_url['host'] . ( isset( $cli_url['port'] ) ? ':' . $cli_url['port'] : '' );
+	$_SERVER['SERVER_NAME'] = $cli_url['host'];
+	$_SERVER['REQUEST_URI'] = '/';
+}
 
 if ( ! defined( 'ABSPATH' ) ) {
 	define( 'ABSPATH', __DIR__ . '/' );
@@ -64,11 +86,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 require_once ABSPATH . 'wp-settings.php';
 PHP
-
-# Il plugin viene caricato come mu-plugin direttamente dal working tree.
-mkdir -p "$WP/wp-content/mu-plugins"
-php -r 'echo "<?php\nrequire " . var_export( $argv[1], true ) . ";\n";' \
-	"$ROOT/firepunch-images-for-acf.php" > "$WP/wp-content/mu-plugins/firepunch-images-for-acf.php"
+} > "$WP/wp-config.php"
 
 php -r '
 	define( "WP_INSTALLING", true );
@@ -79,8 +97,13 @@ php -r '
 		fwrite( STDERR, $result->get_error_message() . "\n" );
 		exit( 1 );
 	}
-	update_option( "siteurl", "http://example.test" );
-	update_option( "home", "http://example.test" );
-' "$WP"
+	update_option( "siteurl", $argv[2] );
+	update_option( "home", $argv[2] );
+' "$WP" "$SITE_URL"
+
+# Carica il plugin dal working tree solo dopo la creazione delle tabelle di WordPress.
+mkdir -p "$WP/wp-content/mu-plugins"
+php -r 'echo "<?php\nrequire " . var_export( $argv[1], true ) . ";\n";' \
+	"$ROOT/firepunch-images-for-acf.php" > "$WP/wp-content/mu-plugins/firepunch-images-for-acf.php"
 
 echo "WordPress $WP_VERSION installed in $WP"

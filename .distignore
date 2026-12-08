@@ -12,6 +12,7 @@
 /tests
 /phpunit.xml.dist
 /.wp-test
+/.wp-demo/
 /.phpunit.result.cache
 
 # macOS Finder metadata: leaks local directory state, including the names of
