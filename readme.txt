@@ -4,7 +4,7 @@ Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.2.6
+Stable tag: 2.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -20,15 +20,15 @@ This tool is built specifically for web developers working with custom themes an
 
 https://www.youtube.com/watch?v=oEg8D7W3K1U
 
-1. **Automatic conversion:** The plugin intercepts JPG and PNG media uploads and generates variants asynchronously in the background, ensuring zero impact on server performance during your daily workflow.
+1. **Automatic conversion:** FirePunch generates smaller AVIF and WebP variants in the background for eligible uploads and images already in the Media Library.
 2. **Predictable URL Structure:** Converted AVIF and WebP variants are saved directly alongside the original media, making them instantly accessible by simply appending `.avif` or `.webp` to the original image URL. For example: `https://example.com/wp-content/uploads/immagine.jpg.webp` and `https://example.com/wp-content/uploads/immagine.jpg.avif`
 3. **Effortless Theme Integration:**  Simply call them inside your custom theme using the standard WordPress function `wp_get_attachment_image()` or the plugin's dedicated helper function `firepunch_img()`.
 4. **Smart HTML5 Fallback:** The plugin automatically rewrites the frontend output into a robust `<picture>` tag. The browser will dynamically load the best possible format based on user compatibility, seamlessly prioritizing **AVIF**, falling back to **WebP**, and using the original **JPG** or **PNG** as the ultimate safety fallback.
 
 ### Key Features:
-* **Asynchronous Background Processing:** Leverages Action Scheduler (or WP-Cron with a safety offset) to process images sequentially without locking up the server or triggering execution timeouts. If a run is cut short by a server timeout anyway, it is detected and resumed automatically from where it stopped.
+* **Asynchronous Background Processing:** A persistent queue runs through WP-Cron and can be woken by Action Scheduler when available. It saves progress after each file, so an interrupted job can resume.
 * **Smart Hybrid Engine:** Tries ImageMagick first for premium encoding and seamlessly falls back to GD when necessary, dynamically boosting memory limits to prevent crashes on large files.
-* **Zero Disk I/O Abuse:** Caches the status of all available file variants directly inside the attachment metadata in the database. No endless file system lookups on every single page load.
+* **Read-only frontend:** FirePunch renders the picture markup directly from the saved variant records.
 * **Modern HTML5 Rewriting:** Utilizes the native `WP_HTML_Tag_Processor` (introduced in WP 6.2) to safely rewrite `<img>` tags into multi-source `<picture>` structures.
 * **Automatic Cleanup:** When an image is deleted from the media library, all associated AVIF and WebP variants are permanently removed, featuring path traversal protection.
 * **Zero ACF Dependencies:** Built 100% WordPress-native with absolutely no reliance on Advanced Custom Fields, making it perfectly compatible with any custom theme workflow.
@@ -89,9 +89,14 @@ The plugin needs the attachment ID. With the ACF **Return Format** set to **Imag
 == Frequently Asked Questions ==
 
 = Is the plugin retroactive? Does it optimize existing media library images? =
-Not automatically, yet. Images uploaded before the plugin was activated are converted when their thumbnails are regenerated, for example with the Regenerate Thumbnails plugin or the `wp media regenerate` WP-CLI command, which run the same background conversion as a new upload. Until then they are served in their original format and nothing breaks. A built-in bulk conversion is planned for a future release.
+Yes. Starting with 2.3, the background worker scans the existing Media Library in batches and reuses valid variants from previous versions. Open **Settings → FirePunch** to see progress or start a fresh scan and retry failed conversions. In the Media Library list, the **FirePunch** column shows each image's status and savings by format.
 
-Earlier versions of this answer said that older images were converted on the fly the first time a visitor requested them. That was not accurate: the plugin only detected variants that already existed on disk.
+WP-CLI can convert media directly, including on sites where WP-Cron is disabled.
+
+    wp firepunch convert --missing
+    wp firepunch convert --all --ids=42,91
+
+`--missing` is the default. It checks for missing or outdated variants and retries failures. `--all` forces re-encoding. Omit `--ids` to process the entire library. Background conversion requires a running WP-Cron or Action Scheduler runner.
 
 = How do I verify if images are being served in AVIF or WebP? =
 Visit your website's frontend, right-click on an image, and select "Inspect" from your browser developer tools. If you see your original <img> tag wrapped inside a modern <picture> block containing <source type="image/avif"> and <source type="image/webp"> tags, the plugin is working perfectly.
@@ -102,8 +107,8 @@ No crashes or errors will occur. The plugin performs environment capability chec
 = Does it automatically process images added via the Gutenberg Block Editor? =
 Currently, this plugin focuses entirely on custom theme architecture, theme templates, and custom meta fields (like ACF). It does not scan or overwrite the textual content inside "the_content" block data, ensuring absolute structural speed and lightweight database performance.
 
-= Will I lose my converted image files if I deactivate the plugin? =
-No. Deactivating the plugin simply removes the frontend filters, returning your site to rendering the original JPEG/PNG files. All generated .webp and .avif files remain completely secure within your "/uploads/" directory to avoid accidental data loss, ready to be utilized again whenever you re-activate the plugin.
+= Will I lose my converted image files if I deactivate or uninstall the plugin? =
+The AVIF and WebP files stay in uploads. Deactivation pauses conversion and preserves progress for reactivation. Uninstalling removes FirePunch's queue and progress data.
 
 == Screenshots ==
 
@@ -111,6 +116,13 @@ No. Deactivating the plugin simply removes the frontend filters, returning your 
 2. Mirror file variants successfully generated in the background inside the standard WordPress uploads folder.
 
 == Changelog ==
+
+= 2.3.0 =
+* Converts existing Media Library images in background batches, with progress and retry controls in Settings → FirePunch.
+* Adds `wp firepunch convert` for direct library conversion and an attachment column with status and savings per format.
+* Uses a persistent per-image queue that recovers unfinished work. WebP is processed before AVIF and each variant is published atomically.
+* Stores conversion progress separately from WordPress attachment metadata. The frontend reads the saved results.
+* Removes FirePunch's queue data on uninstall and preserves generated image files.
 
 = 2.2.6 =
 
@@ -209,6 +221,9 @@ Developer notes:
 * Initial plugin release.
 
 == Upgrade Notice ==
+
+= 2.3.0 =
+Starts a background scan of your existing Media Library. Monitor progress in Settings → FirePunch or use WP-CLI to convert selected attachments.
 
 = 2.2.6 =
 Fixes cases in which the picture tag showed a broken image (crops without srcset, images edited in the WordPress editor, CDN and offload URLs), applies the announced AVIF quality for real, and converts edited and replaced images again. Recommended update.

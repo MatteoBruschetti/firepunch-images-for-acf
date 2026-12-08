@@ -1,6 +1,6 @@
 <?php
 /**
- * Test end-to-end su un WordPress reale (SQLite) con l'editor GD.
+ * Test end-to-end su un WordPress reale (SQLite) con GD e fallback da Imagick.
  *
  * Ogni test crea allegati veri, esegue la conversione e controlla il markup che il
  * frontend produce: la regola principale è che nessun <source> punti a un file che non
@@ -52,6 +52,99 @@ class FirePunchTest extends TestCase {
 		$_REQUEST          = array();
 	}
 
+	public function test_worker_recovers_a_lost_job_without_writing_wordpress_metadata(): void {
+		$uploads = wp_upload_dir();
+		$file    = $uploads['path'] . '/firepunch-' . uniqid() . '.jpg';
+		$this->write_photo( $file, 42 );
+		$id       = $this->create_image_attachment( $file, 'image/jpeg' );
+		$metadata = get_post_meta( $id, '_wp_attachment_metadata', true );
+
+		$this->assertSame( 'queued', get_post_meta( $id, '_firepunch', true )['status'] ?? null );
+		wp_clear_scheduled_hook( 'firepunch_process_queue' );
+		$this->assertStringNotContainsString( '<picture', wp_get_attachment_image( $id ) );
+		$this->assertSame( $metadata, get_post_meta( $id, '_wp_attachment_metadata', true ) );
+
+		do_action( 'firepunch_process_queue' );
+
+		$this->assertSame( 'done', get_post_meta( $id, '_firepunch', true )['status'] );
+		$this->assertSame( $metadata, get_post_meta( $id, '_wp_attachment_metadata', true ) );
+		$this->assertFileExists( $file . '.webp' );
+		$this->assertNoMissingFiles( $this->get_sources( wp_get_attachment_image( $id ) ) );
+	}
+
+	public function test_upgrade_converts_an_attachment_without_state(): void {
+		$uploads = wp_upload_dir();
+		$file    = $uploads['path'] . '/firepunch-' . uniqid() . '.jpg';
+		$this->write_photo( $file, 43 );
+		$id = $this->create_image_attachment( $file, 'image/jpeg' );
+
+		delete_post_meta( $id, '_firepunch' );
+		delete_option( 'firepunch_library_scan' );
+		$this->assertStringNotContainsString( '<picture', wp_get_attachment_image( $id ) );
+		$this->assertFalse( metadata_exists( 'post', $id, '_firepunch' ) );
+
+		do_action( 'firepunch_process_queue' );
+
+		$this->assertFileExists( $file . '.webp' );
+		$this->assertStringContainsString( 'image/webp', wp_get_attachment_image( $id ) );
+	}
+
+	public function test_interrupted_encoding_resumes_from_a_webp_checkpoint(): void {
+		$this->require_avif();
+
+		$uploads = wp_upload_dir();
+		$file    = $uploads['path'] . '/firepunch-' . uniqid() . '.jpg';
+		$this->write_photo( $file, 44 );
+		$id     = $this->create_image_attachment( $file, 'image/jpeg' );
+		$editor = new class( '' ) extends WP_Image_Editor_GD {
+			public static $interrupt = true;
+
+			public function save( $destfilename = null, $mime_type = null ) {
+				$saved = parent::save( $destfilename, $mime_type );
+				if ( 'image/avif' === $mime_type && self::$interrupt ) {
+					self::$interrupt = false;
+					throw new RuntimeException( 'Encoding interrupted' );
+				}
+				return $saved;
+			}
+		};
+		$this->add_test_filter( 'wp_image_editors', static fn() => array( get_class( $editor ) ), 20 );
+
+		try {
+			$this->plugin->process_attachment_variants( $id );
+			$this->fail( 'The fixture should interrupt AVIF encoding.' );
+		} catch ( RuntimeException $error ) {
+			$this->assertSame( 'Encoding interrupted', $error->getMessage() );
+		}
+
+		$state = get_post_meta( $id, '_firepunch', true );
+		$inode = fileinode( $file . '.webp' );
+		$this->assertSame( 'processing', $state['status'] );
+		$this->assertFileExists( $state['temporary'] );
+		$this->assertFileDoesNotExist( $file . '.avif' );
+		$this->assertStringContainsString( 'image/webp', wp_get_attachment_image( $id ) );
+
+		do_action( 'firepunch_process_queue' );
+
+		clearstatcache();
+		$this->assertSame( $inode, fileinode( $file . '.webp' ) );
+		$this->assertFileDoesNotExist( $state['temporary'] );
+		$this->assertFileExists( $file . '.avif' );
+		$this->assertSame( 'done', get_post_meta( $id, '_firepunch', true )['status'] );
+	}
+
+	public function test_periodic_scan_reencodes_after_quality_changes(): void {
+		$id   = $this->create_converted_image();
+		$file = get_attached_file( $id );
+		$this->add_test_filter( 'firepunch_variant_quality', static fn( $quality, $mime ) => 'image/webp' === $mime ? 40 : $quality, 10, 2 );
+		delete_option( 'firepunch_library_scan' );
+
+		do_action( 'firepunch_process_queue' );
+
+		$this->assertSame( $this->reference_size( $file, 'webp', 40 ), filesize( $file . '.webp' ) );
+		$this->assertSame( 'done', get_post_meta( $id, '_firepunch', true )['status'] );
+	}
+
 	public function test_webp_variant_uses_plugin_quality(): void {
 		$id   = $this->create_converted_image();
 		$file = get_attached_file( $id );
@@ -68,6 +161,43 @@ class FirePunchTest extends TestCase {
 
 		$this->assertFileExists( $file . '.avif' );
 		$this->assertSame( $this->reference_size( $file, 'avif', 60 ), filesize( $file . '.avif' ), 'AVIF non generato a qualità 60.' );
+	}
+
+	public function test_imagick_webp_falls_back_to_gd_for_avif(): void {
+		$this->require_avif();
+
+		require_once ABSPATH . WPINC . '/class-wp-image-editor-imagick.php';
+		if ( ! WP_Image_Editor_Imagick::test() || ! WP_Image_Editor_Imagick::supports_mime_type( 'image/webp' ) ) {
+			$this->markTestSkipped( 'Imagick senza supporto WebP.' );
+		}
+
+		// Model an Imagick build without AVIF while keeping the real WebP encoder.
+		$editor = new class( '' ) extends WP_Image_Editor_Imagick {
+			public static $webp_files = array();
+
+			public static function supports_mime_type( $mime_type ) {
+				return 'image/avif' !== $mime_type && parent::supports_mime_type( $mime_type );
+			}
+
+			public function save( $destfilename = null, $mime_type = null ) {
+				$source = $this->file;
+				$saved  = parent::save( $destfilename, $mime_type );
+				if ( 'image/webp' === $mime_type && ! is_wp_error( $saved ) ) {
+					self::$webp_files[] = $source;
+				}
+				return $saved;
+			}
+		};
+
+		$this->add_test_filter( 'wp_image_editors', static fn() => array( get_class( $editor ), 'WP_Image_Editor_GD' ), 20 );
+
+		$id   = $this->create_converted_image();
+		$file = get_attached_file( $id );
+
+		$this->assertContains( $file, $editor::$webp_files );
+		$this->assertSame( 'image/webp', wp_get_image_mime( $file . '.webp' ) );
+		$this->assertSame( 'image/avif', wp_get_image_mime( $file . '.avif' ) );
+		$this->assertSame( $this->reference_size( $file, 'avif', 60 ), filesize( $file . '.avif' ) );
 	}
 
 	public function test_quality_filter_is_applied(): void {
@@ -90,11 +220,10 @@ class FirePunchTest extends TestCase {
 		imagepng( $image, $file, 9 );
 
 		$id        = $this->create_image_attachment( $file, 'image/png' );
-		$variants  = array( $file . '.webp', $file . '.avif' );
 		$discarded = array();
-		$this->add_test_filter( 'wp_delete_file', static function ( $path ) use ( $variants, &$discarded ) {
-			if ( in_array( $path, $variants, true ) && filesize( $path ) > 0 ) {
-				$discarded[] = $path;
+		$this->add_test_filter( 'wp_delete_file', static function ( $path ) use ( &$discarded ) {
+			if ( str_starts_with( wp_basename( $path ), '.firepunch-' ) && filesize( $path ) > 0 ) {
+				$discarded[] = pathinfo( $path, PATHINFO_EXTENSION );
 			}
 			return $path;
 		} );
@@ -111,7 +240,7 @@ class FirePunchTest extends TestCase {
 		}
 
 		$this->assertSame( array(), $warnings );
-		$this->assertEqualsCanonicalizing( $variants, $discarded );
+		$this->assertSame( array( 'webp', 'avif' ), $discarded );
 		$this->assertFileDoesNotExist( $file . '.webp' );
 		$this->assertFileDoesNotExist( $file . '.avif' );
 	}
@@ -158,12 +287,6 @@ class FirePunchTest extends TestCase {
 	public function test_image_edit_requeues_conversion_and_never_serves_old_variants(): void {
 		$id = $this->create_converted_image();
 
-		// Il frontend vede l'immagine prima della modifica e salva le chiavi a shutdown.
-		wp_get_attachment_image( $id, 'full' );
-		$this->plugin->flush_variant_writes();
-
-		wp_clear_scheduled_hook( 'mb_avif_webp_generate_variants', array( $id ) );
-
 		$_REQUEST = array(
 			'history' => '[{"r":90}]',
 			'target'  => 'all',
@@ -173,7 +296,7 @@ class FirePunchTest extends TestCase {
 		$result   = wp_save_image( $id );
 		$this->assertTrue( empty( $result->error ), $result->error ?? '' );
 
-		$this->assertNotFalse( wp_next_scheduled( 'mb_avif_webp_generate_variants', array( $id ) ), 'Conversione non riaccodata dopo la modifica.' );
+		$this->assertSame( 'queued', get_post_meta( $id, '_firepunch', true )['status'] );
 		$this->assertNoMissingFiles( $this->get_sources( wp_get_attachment_image( $id, 'full' ) ) );
 
 		$this->plugin->process_attachment_variants( $id );
@@ -192,16 +315,21 @@ class FirePunchTest extends TestCase {
 		$file = get_attached_file( $id );
 		$old  = md5_file( $file . '.webp' );
 
-		// Stesso nome, contenuto diverso e più recente: come Enable Media Replace.
+		// Some replacements preserve the original path and filesystem timestamp.
+		$mtime = filemtime( $file );
 		$this->write_photo( $file, 99 );
-		touch( $file, time() + 5 );
+		touch( $file, $mtime );
 		clearstatcache();
 
 		wp_update_attachment_metadata( $id, wp_generate_attachment_metadata( $id, $file ) );
+		$this->assertStringNotContainsString( '<picture', wp_get_attachment_image( $id ) );
+
 		$this->plugin->process_attachment_variants( $id );
 		clearstatcache();
 
 		$this->assertFileExists( $file . '.webp' );
+		$state = get_post_meta( $id, '_firepunch', true );
+		$this->assertSame( 'done', $state['status'], wp_json_encode( $state ) );
 		$this->assertNotSame( $old, md5_file( $file . '.webp' ) );
 	}
 

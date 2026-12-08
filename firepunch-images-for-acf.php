@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FirePunch | Instant AVIF & WebP images for Advanced Custom Fields developers
  * Description: Automatic and asynchronous AVIF & WebP image optimization for ACF custom themes.
- * Version:     2.2.6
+ * Version:     2.3.0
  * Author:      Matteo Bruschetti
  * Author URI:  https://matteobruschetti.it
  * License:     GPLv2 or later
@@ -31,61 +31,20 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Class MB_AVIF_WebP_Optimizer
  *
- * Handles backend image generation, frontend HTML rewriting, metadata manipulation,
- * and attachment deletion cleanup for AVIF and WebP variants.
+ * Handles the conversion queue, frontend HTML rewriting and variant cleanup.
  */
 class MB_AVIF_WebP_Optimizer {
 
-	/**
-	 * Cron hook that re-queues conversions killed by a PHP timeout.
-	 */
-	const RECOVERY_HOOK = 'firepunch_recover_stalled_variants';
+	const STATE_META      = '_firepunch';
+	const SCAN_OPTION     = 'firepunch_library_scan';
+	const WORKER_HOOK     = 'firepunch_process_queue';
+	const ASYNC_HOOK      = 'firepunch_wake_queue';
+	const LEGACY_JOB      = 'mb_avif_webp_generate_variants';
+	const LEGACY_RECOVERY = 'firepunch_recover_stalled_variants';
+	const RUN_SECONDS     = 20;
+	const MAX_ATTEMPTS    = 3;
 
-	/**
-	 * Postmeta holding the UNIX timestamp at which a conversion run started.
-	 *
-	 * Presente = quel run non è arrivato alla fine. Viene rimosso al completamento.
-	 */
-	const PENDING_META = '_firepunch_pending';
-
-	/**
-	 * Postmeta counting how many incomplete runs an attachment has accumulated.
-	 */
-	const ATTEMPTS_META = '_firepunch_attempts';
-
-	/**
-	 * How many incomplete runs to tolerate before giving up on an attachment.
-	 */
-	const MAX_ATTEMPTS = 3;
-
-	/**
-	 * Seconds before an unfinished run is considered stalled rather than in progress.
-	 *
-	 * 15 minuti: abbondantemente più del tempo che serve a un singolo allegato, così
-	 * non rimettiamo in coda un job che sta ancora legittimamente lavorando.
-	 */
-	const STALL_GRACE_SECONDS = 900;
-
-	/**
-	 * Instance of this class.
-	 *
-	 * @var MB_AVIF_WebP_Optimizer|null
-	 */
 	private static $instance = null;
-
-	/**
-	 * Re-entrancy guard raised while persisting variant keys.
-	 *
-	 * @var bool
-	 */
-	private $persisting = false;
-
-	/**
-	 * Variant keys queued for persistence at shutdown, keyed by attachment ID.
-	 *
-	 * @var array
-	 */
-	private $pending_variant_writes = array();
 
 	/**
 	 * Get the singleton instance.
@@ -103,27 +62,19 @@ class MB_AVIF_WebP_Optimizer {
 	 * Constructor. Registers hooks.
 	 */
 	private function __construct() {
-		// Backend hook for variant generation when attachment metadata is generated
 		add_filter( 'wp_generate_attachment_metadata', array( $this, 'generate_variants_on_upload' ), 10, 2 );
-
-		// Asynchronous background generation hook
-		add_action( 'mb_avif_webp_generate_variants', array( $this, 'process_attachment_variants' ) );
-
-		// Frontend hooks for rewriting <img> to <picture>
-		add_filter( 'wp_get_attachment_image', array( $this, 'filter_attachment_image_html' ), 10, 5 );
-
-		// Metadata hook for dynamic "ghost file" inclusion
-		add_filter( 'wp_get_attachment_metadata', array( $this, 'filter_attachment_metadata' ), 10, 2 );
-
-		// Image edits (crop, rotate, restore) replace files without regenerating metadata
 		add_filter( 'wp_update_attachment_metadata', array( $this, 'handle_metadata_update' ), 10, 2 );
-
-		// Cleanup hook when attachment is deleted
+		add_filter( 'wp_get_attachment_image', array( $this, 'filter_attachment_image_html' ), 10, 5 );
 		add_action( 'delete_attachment', array( $this, 'cleanup_variants_on_delete' ) );
 
-		// Recovery sweeper for runs killed mid-way by a PHP timeout
-		add_action( 'init', array( $this, 'maybe_schedule_recovery' ) );
-		add_action( self::RECOVERY_HOOK, array( $this, 'recover_stalled_variants' ) );
+		add_filter( 'cron_schedules', array( $this, 'cron_intervals' ) );
+		add_action( 'init', array( $this, 'ensure_worker_schedule' ) );
+		add_action( self::WORKER_HOOK, array( $this, 'process_queue' ) );
+		add_action( self::ASYNC_HOOK, array( $this, 'process_queue' ) );
+
+		add_action( 'admin_post_firepunch_convert_library', array( $this, 'start_library_conversion' ) );
+		add_filter( 'manage_media_columns', array( $this, 'add_media_column' ) );
+		add_action( 'manage_media_custom_column', array( $this, 'render_media_column' ), 10, 2 );
 
 		// Diagnostic page hook
 		add_action( 'admin_menu', array( $this, 'add_diagnostic_page' ) );
@@ -145,602 +96,887 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	/**
-	 * Backend Hook: Generates AVIF and WebP files when image metadata is generated.
-	 *
-	 * @param array $metadata      Attachment metadata.
-	 * @param int   $attachment_id Attachment ID.
-	 * @return array
+	 * Queues new uploads and regenerations, including replacements at the same path.
 	 */
 	public function generate_variants_on_upload( $metadata, $attachment_id ) {
-		// Verify this is an image attachment by checking file presence.
-		if ( empty( $metadata['file'] ) ) {
-			return $metadata;
+		if ( ! empty( $metadata['file'] ) && $this->is_convertible_attachment( $attachment_id ) ) {
+			$this->cleanup_orphaned_variants( $attachment_id, $metadata );
+			// A regeneration can overwrite a source at the same path and within
+			// the same filesystem timestamp. Re-encode known attachments in that case.
+			$state = $this->get_state( $attachment_id );
+			$force = ! empty( $state['hash'] ) || ! empty( $state['prior_hash'] );
+			$this->enqueue_attachment( $attachment_id, $force, $this->get_source_files( $metadata ) );
 		}
-
-		// Le GIF non vengono convertite: evitiamo di accodare un job che scarterebbe
-		// comunque il file a fine pipeline. Il motivo è spiegato in
-		// generate_variants_for_file(), che resta il controllo autoritativo.
-		if ( 'image/gif' === get_post_mime_type( $attachment_id ) ) {
-			return $metadata;
-		}
-
-		// Gli allegati non-immagine non producono varianti: senza questo controllo ogni
-		// upload di quel tipo accodava un job che scartava il file solo a fine pipeline,
-		// gonfiando la coda e la catena di offset di WP-Cron. Le anteprime dei PDF non
-		// arrivano qui: i loro metadati non hanno la chiave 'file' e il return sopra le
-		// esclude già.
-		if ( ! wp_attachment_is_image( $attachment_id ) ) {
-			return $metadata;
-		}
-
-		// Questo hook scatta anche a ogni rigenerazione dei ritagli: se le dimensioni
-		// registrate sono cambiate, i vecchi file non esistono più ma le loro varianti
-		// resterebbero su disco per sempre, invisibili sia al frontend che alla
-		// cancellazione dell'allegato.
-		$this->cleanup_orphaned_variants( $attachment_id, $metadata );
-
-		$this->enqueue_variant_job( $attachment_id );
-
 		return $metadata;
 	}
 
 	/**
-	 * Re-queues the conversion when a metadata save replaces the source files.
-	 *
-	 * L'editor immagini di WordPress (ritaglio, rotazione, scala, ripristino
-	 * dell'originale) scrive file nuovi e salva i metadati con
-	 * wp_update_attachment_metadata(), senza passare da wp_generate_attachment_metadata:
-	 * generate_variants_on_upload() non scatta, le nuove immagini non ricevevano mai
-	 * varianti e le chiavi del file precedente restavano nei metadati.
-	 *
-	 * @param array $data          Attachment metadata about to be saved.
-	 * @param int   $attachment_id Attachment ID.
-	 * @return array
+	 * Image edits can change the file list without running metadata generation.
 	 */
 	public function handle_metadata_update( $data, $attachment_id ) {
-		if ( ! is_array( $data ) || empty( $data['file'] ) ) {
+		if ( ! is_array( $data ) || empty( $data['file'] ) || ! $this->is_convertible_attachment( $attachment_id ) ) {
 			return $data;
 		}
 
-		$stored = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
+		$stored = wp_get_attachment_metadata( $attachment_id, true );
+		$files  = $this->get_source_files( $data );
 
-		// Primo salvataggio dell'upload: se ne occupa generate_variants_on_upload().
-		if ( ! is_array( $stored ) || empty( $stored['file'] ) ) {
+		if ( empty( $stored['file'] ) ) {
 			return $data;
 		}
 
-		if ( ! $this->source_files_changed( $stored, $data ) ) {
-			return $data;
+		if ( $files !== $this->get_source_files( $stored ) ) {
+			$this->cleanup_orphaned_variants( $attachment_id, $data );
+			$this->enqueue_attachment( $attachment_id, false, $files );
+		} else {
+			$state = $this->get_state( $attachment_id );
+			$full  = $state['files'][ $files['full'] ] ?? array();
+			if ( isset( $full['stamp'] ) ) {
+				$uploads = wp_get_upload_dir();
+				$path    = trailingslashit( $uploads['basedir'] ) . $files['full'];
+				if ( $full['stamp'] !== $this->source_stamp( $path ) ) {
+					$this->enqueue_attachment( $attachment_id, true, $files );
+				}
+			}
 		}
 
-		$this->cleanup_orphaned_variants( $attachment_id, $data );
-		$this->enqueue_variant_job( $attachment_id );
+		return $data;
+	}
 
-		return $this->strip_stale_variant_keys( $data );
+	private function is_convertible_attachment( $attachment_id ) {
+		$mime = (string) get_post_mime_type( $attachment_id );
+		return 'attachment' === get_post_type( $attachment_id )
+			&& 'inherit' === get_post( $attachment_id )->post_status
+			&& str_starts_with( $mime, 'image/' )
+			&& ! in_array( $mime, array( 'image/gif', 'image/svg+xml' ), true );
 	}
 
 	/**
-	 * Whether a metadata save points the original or an existing size to a different file.
-	 *
-	 * Un taglio che compare o sparisce non conta: durante l'upload e la rigenerazione il
-	 * core salva i metadati un taglio alla volta, e quei flussi passano già da
-	 * generate_variants_on_upload().
-	 *
-	 * @param array $stored Metadata currently in the database.
-	 * @param array $data   Metadata about to be saved.
-	 * @return bool
+	 * Maps the full size and named sizes to their paths relative to uploads.
 	 */
-	private function source_files_changed( $stored, $data ) {
-		if ( $stored['file'] !== $data['file'] ) {
-			return true;
+	private function get_source_files( $metadata ) {
+		$files = array( 'full' => $metadata['file'] );
+		$dir   = dirname( $metadata['file'] );
+
+		foreach ( (array) ( $metadata['sizes'] ?? array() ) as $size_key => $size ) {
+			if ( 'full' !== $size_key && ! empty( $size['file'] ) ) {
+				$files[ $size_key ] = '.' === $dir ? $size['file'] : $dir . '/' . $size['file'];
+			}
 		}
 
-		if ( empty( $stored['sizes'] ) || empty( $data['sizes'] ) || ! is_array( $data['sizes'] ) ) {
+		ksort( $files );
+		return $files;
+	}
+
+	/**
+	 * Opens a site-local lock. Keep the lock files in place so every process
+	 * locks the same inode. The OS releases a lock if a PHP process exits.
+	 *
+	 * @return resource|false
+	 */
+	private function acquire_lock( $name, $blocking = true ) {
+		$uploads = wp_upload_dir();
+		if ( ! empty( $uploads['error'] ) ) {
 			return false;
 		}
 
-		foreach ( $data['sizes'] as $size_key => $size ) {
-			if ( isset( $size['file'], $stored['sizes'][ $size_key ]['file'] ) && $stored['sizes'][ $size_key ]['file'] !== $size['file'] ) {
-				return true;
-			}
+		$path = trailingslashit( $uploads['basedir'] ) . '.firepunch-' . get_current_blog_id() . '-' . $name . '.lock';
+		// Native streams are required for an advisory lock shared across PHP requests.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged
+		$handle = @fopen( $path, 'c' );
+		if ( false === $handle ) {
+			return false;
 		}
+		if ( ! flock( $handle, $blocking ? LOCK_EX : LOCK_EX | LOCK_NB ) ) {
+			$this->release_lock( $handle );
+			return false;
+		}
+		return $handle;
+	}
 
-		return false;
+	private function release_lock( $handle ) {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $handle );
+	}
+
+	private function get_state( $attachment_id, $fresh = false ) {
+		if ( $fresh ) {
+			wp_cache_delete( $attachment_id, 'post_meta' );
+		}
+		$state = get_post_meta( $attachment_id, self::STATE_META, true );
+		return is_array( $state ) ? $state : array();
 	}
 
 	/**
-	 * Removes variant keys that name a file other than the one they sit next to.
-	 *
-	 * Senza le chiavi has_complete_variant_keys() torna falsa e il frontend riscansiona
-	 * il disco finché il job appena accodato non scrive i valori reali.
-	 *
-	 * @param array $metadata Attachment metadata.
-	 * @return array
+	 * Records work before notifying either scheduler. A new revision invalidates
+	 * an encoding started before a replacement or edit.
 	 */
-	private function strip_stale_variant_keys( $metadata ) {
-		foreach ( array( 'webp', 'avif' ) as $format ) {
-			$key = $format . '_file';
-
-			if ( isset( $metadata[ $key ] ) && $metadata[ $key ] !== $metadata['file'] . '.' . $format ) {
-				unset( $metadata[ $key ] );
-			}
-
-			if ( empty( $metadata['sizes'] ) || ! is_array( $metadata['sizes'] ) ) {
-				continue;
-			}
-
-			foreach ( $metadata['sizes'] as $size_key => $size ) {
-				if ( isset( $size[ $key ] ) && ( empty( $size['file'] ) || $size[ $key ] !== $size['file'] . '.' . $format ) ) {
-					unset( $metadata['sizes'][ $size_key ][ $key ] );
-				}
-			}
+	private function enqueue_attachment( $attachment_id, $force = false, $layout = array(), $expected_revision = null ) {
+		$lock = $this->acquire_lock( 'state' );
+		if ( false === $lock ) {
+			return false;
 		}
-
-		return $metadata;
-	}
-
-	/**
-	 * Queues the background conversion for one attachment.
-	 *
-	 * Estratta da generate_variants_on_upload() perché il recupero dei run interrotti
-	 * deve riaccodare esattamente allo stesso modo.
-	 *
-	 * @param int $attachment_id Attachment ID.
-	 * @return void
-	 */
-	private function enqueue_variant_job( $attachment_id ) {
-		// Scheduliamo l'elaborazione in background
-		if ( function_exists( 'as_enqueue_async_action' ) ) {
-			// Action Scheduler (WooCommerce e altri) gestisce le code in background in modo sequenziale
-			as_enqueue_async_action( 'mb_avif_webp_generate_variants', array( (int) $attachment_id ) );
-		} else {
-			// WP-Cron fallback con distanziamento degli eventi (offset) per evitare congestioni/DoS
-			$now = time();
-
-			// get_transient() torna false se assente: il cast a int lo rende 0, quindi
-			// minore di $now, ed è già il caso "riparti da adesso".
-			$last_scheduled = (int) get_transient( 'mb_avif_webp_last_scheduled' );
-
-			if ( $last_scheduled < $now ) {
-				$schedule_time = $now;
-			} else {
-				$schedule_time = $last_scheduled + 10; // Spazia gli eventi di 10 secondi l'uno dall'altro
+		try {
+			$previous = $this->get_state( $attachment_id, true );
+			if ( ! empty( $previous['deleted'] ) || ! $this->is_convertible_attachment( $attachment_id )
+				|| ( null !== $expected_revision && $expected_revision !== ( $previous['revision'] ?? '' ) )
+			) {
+				return false;
 			}
 
-			// Tetto all'orizzonte di pianificazione. Senza di esso un import massiccio
-			// spinge la testa della catena a giorni di distanza e le ultime immagini non
-			// verrebbero convertite per giorni. Raggiunto il tetto gli eventi si
-			// accumulano sullo stesso istante: recover_stalled_variants() è la rete di
-			// sicurezza per i run che finiscono in timeout.
-			$schedule_time = min( $schedule_time, $now + ( 6 * HOUR_IN_SECONDS ) );
-
-			// Il TTL deve coprire l'orizzonte pianificato. Con il vecchio HOUR_IN_SECONDS
-			// fisso, una coda più lunga di un'ora faceva scadere il transient prima di
-			// raggiungere la sua stessa testa: get_transient() tornava false, la catena
-			// ripartiva da $now e da quel momento ogni nuovo evento si ammassava sugli
-			// altri, esattamente la raffica che l'offset esiste per evitare.
-			$ttl = ( $schedule_time - $now ) + HOUR_IN_SECONDS;
-
-			set_transient( 'mb_avif_webp_last_scheduled', $schedule_time, $ttl );
-			wp_schedule_single_event( $schedule_time, 'mb_avif_webp_generate_variants', array( (int) $attachment_id ) );
+			return (bool) update_post_meta(
+				$attachment_id,
+				self::STATE_META,
+				array(
+					'status'       => 'queued',
+					'revision'     => wp_generate_uuid4(),
+					'updated'      => time(),
+					'layout'       => $layout,
+					'force'        => $force || ! empty( $previous['force'] ),
+					'prior_hash'   => $previous['hash'] ?? $previous['prior_hash'] ?? '',
+					'prior_layout' => ( $previous['layout'] ?? array() ) ?: ( $previous['prior_layout'] ?? array() ),
+					'temporary'    => $previous['temporary'] ?? '',
+					'files'        => array(),
+					'attempts'     => 0,
+				)
+			);
+		} finally {
+			$this->release_lock( $lock );
+			if ( null === $expected_revision ) {
+				$this->wake_worker();
+			}
 		}
 	}
 
-	/**
-	 * Registers the recurring recovery sweep if it is not scheduled yet.
-	 *
-	 * @return void
-	 */
-	public function maybe_schedule_recovery() {
-		if ( ! wp_next_scheduled( self::RECOVERY_HOOK ) ) {
-			wp_schedule_event( time() + self::STALL_GRACE_SECONDS, 'hourly', self::RECOVERY_HOOK );
-		}
-	}
-
-	/**
-	 * Clears the scheduled recovery sweep. Runs on plugin deactivation.
-	 *
-	 * @return void
-	 */
-	public static function on_deactivate() {
-		wp_clear_scheduled_hook( self::RECOVERY_HOOK );
-	}
-
-	/**
-	 * Re-queues conversions whose run never reached the end.
-	 *
-	 * Un timeout PHP a metà di process_attachment_variants() uccide la richiesta senza
-	 * lasciare traccia: i tagli non ancora elaborati non ricevono varianti e nulla li
-	 * rimette in coda. "Variante mancante" non è un segnale utilizzabile, perché
-	 * keep_only_if_smaller() cancella di proposito le varianti controproducenti; serve
-	 * quindi un marcatore esplicito di lavoro iniziato e non concluso.
-	 *
-	 * Il riaccodamento è economico: generate_variants_for_file() esce subito sui file
-	 * già convertiti, quindi ogni tentativo riprende da dove si era fermato.
-	 *
-	 * @return void
-	 */
-	public function recover_stalled_variants() {
-		$stalled = get_posts(
-			array(
-				'post_type'              => 'attachment',
-				'post_status'            => 'inherit',
-				'numberposts'            => 20,
-				'fields'                 => 'ids',
-				'orderby'                => 'ID',
-				'order'                  => 'ASC',
-				'update_post_meta_cache' => false,
-				'update_post_term_cache' => false,
-				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
-				'meta_query'             => array(
-					array(
-						'key'     => self::PENDING_META,
-						'value'   => time() - self::STALL_GRACE_SECONDS,
-						'compare' => '<',
-						'type'    => 'NUMERIC',
-					),
-				),
-			)
+	public function cron_intervals( $schedules ) {
+		$schedules['firepunch_minute'] = array(
+			'interval' => MINUTE_IN_SECONDS,
+			'display'  => __( 'Every minute', 'firepunch-images-for-acf' ),
 		);
+		return $schedules;
+	}
 
-		if ( empty( $stalled ) ) {
+	public function ensure_worker_schedule() {
+		if ( wp_next_scheduled( self::WORKER_HOOK ) ) {
 			return;
 		}
 
-		foreach ( $stalled as $attachment_id ) {
-			$attempts = (int) get_post_meta( $attachment_id, self::ATTEMPTS_META, true );
+		$lock = $this->acquire_lock( 'state', false );
+		if ( false === $lock ) {
+			return;
+		}
+		try {
+			wp_cache_delete( 'cron', 'options' );
+			wp_cache_delete( 'alloptions', 'options' );
+			if ( ! wp_next_scheduled( self::WORKER_HOOK ) ) {
+				wp_schedule_event( time(), 'firepunch_minute', self::WORKER_HOOK );
+			}
+		} finally {
+			$this->release_lock( $lock );
+		}
+	}
 
-			if ( $attempts >= self::MAX_ATTEMPTS ) {
-				// Rinunciamo. Senza questo tetto un allegato che non riesce mai a
-				// completare (immagine enorme, encoder lento, time limit basso)
-				// verrebbe riaccodato in eterno a ogni passaggio del recupero.
-				$this->clear_pending_marker( $attachment_id );
+	private function wake_worker() {
+		$this->ensure_worker_schedule();
+		if ( function_exists( 'as_enqueue_async_action' ) && did_action( 'action_scheduler_init' ) ) {
+			if ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) {
+				// An external Action Scheduler runner can keep draining the queue even
+				// when the site does not let WordPress spawn its own cron requests.
+				as_schedule_recurring_action( time(), MINUTE_IN_SECONDS, self::ASYNC_HOOK, array(), 'firepunch', true );
+			} else {
+				as_enqueue_async_action( self::ASYNC_HOOK, array(), 'firepunch', true );
+			}
+		}
+	}
 
-				if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-					// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-					error_log(
-						sprintf(
-							'FirePunch: giving up on attachment %d after %d incomplete conversion runs',
-							$attachment_id,
-							$attempts
-						)
-					);
-				}
+	public static function on_deactivate() {
+		self::clear_schedule( array( self::WORKER_HOOK, self::ASYNC_HOOK, self::LEGACY_JOB, self::LEGACY_RECOVERY ) );
+	}
 
-				continue;
+	private static function clear_schedule( $hooks ) {
+		foreach ( $hooks as $hook ) {
+			wp_unschedule_hook( $hook );
+
+			if ( function_exists( 'as_unschedule_all_actions' ) && did_action( 'action_scheduler_init' ) ) {
+				as_unschedule_all_actions( $hook );
+			}
+		}
+		delete_transient( 'mb_avif_webp_last_scheduled' );
+	}
+
+	/**
+	 * One worker runs at a time, whether called by WP-Cron, Action Scheduler or CLI.
+	 * A processing record seen under this lock belongs to an interrupted run.
+	 */
+	public function process_queue() {
+		$lock = $this->acquire_lock( 'worker', false );
+		if ( false === $lock ) {
+			return;
+		}
+		try {
+			$deadline = microtime( true ) + self::RUN_SECONDS;
+			$queued = $this->query_images( 12, 0, array( 'queued', 'processing' ) )->posts;
+			if ( count( $queued ) < 12 ) {
+				$this->scan_library_batch( $deadline );
+				$queued = $this->query_images( 12, 0, array( 'queued', 'processing' ) )->posts;
 			}
 
-			update_post_meta( $attachment_id, self::ATTEMPTS_META, $attempts + 1 );
-
-			// Rinnoviamo il timestamp: senza questo il passaggio successivo del recupero
-			// riaccoderebbe lo stesso allegato mentre il job appena messo in coda sta
-			// ancora girando, bruciando tentativi a vuoto.
-			update_post_meta( $attachment_id, self::PENDING_META, time() );
-
-			$this->enqueue_variant_job( $attachment_id );
+			foreach ( $queued as $id ) {
+				if ( microtime( true ) >= $deadline ) {
+					break;
+				}
+				$this->process_attachment( $id, $deadline );
+			}
+		} finally {
+			$this->release_lock( $lock );
 		}
 	}
 
 	/**
-	 * Removes the in-progress markers for an attachment.
+	 * Converts one queued attachment in the foreground using the same worker lock.
 	 *
-	 * @param int $attachment_id Attachment ID.
-	 * @return void
-	 */
-	private function clear_pending_marker( $attachment_id ) {
-		delete_post_meta( $attachment_id, self::PENDING_META );
-		delete_post_meta( $attachment_id, self::ATTEMPTS_META );
-	}
-
-	/**
-	 * Background task: elabora in modo asincrono l'allegato per generare le varianti.
-	 *
-	 * @param int $attachment_id Attachment ID.
-	 * @return void
+	 * @return bool Whether a worker lock was acquired.
 	 */
 	public function process_attachment_variants( $attachment_id ) {
-		$attachment_id = absint( $attachment_id );
-		if ( ! $attachment_id ) {
-			return;
+		$lock = $this->acquire_lock( 'worker', false );
+		if ( false === $lock ) {
+			return false;
 		}
-
-		// Rimuoviamo temporaneamente il nostro filtro sui metadati per evitare letture
-		// anticipate o interferenze. Il try/finally garantisce che venga riagganciato
-		// anche se una conversione solleva un errore: senza di esso, con Action Scheduler
-		// che elabora un intero batch in una sola richiesta PHP, un singolo errore
-		// lascerebbe il filtro staccato per tutte le immagini successive del batch.
-		remove_filter( 'wp_get_attachment_metadata', array( $this, 'filter_attachment_metadata' ), 10 );
-
 		try {
-			$metadata = wp_get_attachment_metadata( $attachment_id );
+			$this->process_attachment( absint( $attachment_id ), microtime( true ) + self::RUN_SECONDS );
+		} finally {
+			$this->release_lock( $lock );
+		}
+		return true;
+	}
 
-			if ( empty( $metadata ) || empty( $metadata['file'] ) ) {
-				// Non c'è nulla da convertire: se un tentativo precedente aveva lasciato
-				// un marcatore, togliamolo per non far inseguire al recupero un allegato
-				// che non ha lavoro da fare.
-				$this->clear_pending_marker( $attachment_id );
-				return;
-			}
+	/**
+	 * Computes the effective configuration for this attachment, including
+	 * filters that choose sizes or set quality per source file.
+	 */
+	private function conversion_plan( $id, $metadata, $uploads ) {
+		/**
+		 * Filters the registered sizes that receive variants. The full size is always considered.
+		 *
+		 * @param string[] $sizes Available intermediate size names.
+		 * @param int      $id Attachment ID.
+		 * @param array    $metadata Attachment metadata.
+		 */
+		$selected = (array) apply_filters( 'firepunch_variant_image_sizes', array_keys( (array) ( $metadata['sizes'] ?? array() ) ), $id, $metadata );
+		$plan     = array();
 
-			// Marcatore di lavoro iniziato. Se la richiesta muore per timeout PHP a metà
-			// conversione questo resta nel database, ed è l'unico segnale non ambiguo di
-			// lavoro incompleto: recover_stalled_variants() lo cerca per riaccodare.
-			update_post_meta( $attachment_id, self::PENDING_META, time() );
-
-			$uploads = wp_upload_dir();
-			if ( ! empty( $uploads['error'] ) ) {
-				// Errore potenzialmente transitorio: lasciamo il marcatore, così il
-				// recupero riprova invece di abbandonare l'allegato per sempre.
-				return;
-			}
-
-			$base_dir = $uploads['basedir'] . '/' . dirname( $metadata['file'] );
-			$base_dir = rtrim( $base_dir, '/\\' ) . '/';
-
-			// 1. Process original file
-			$this->generate_variants_for_file( $uploads['basedir'] . '/' . $metadata['file'] );
-
-			// 2. Process all generated sizes (thumbnails, custom sizes, etc.)
-			if ( ! empty( $metadata['sizes'] ) ) {
-				/**
-				 * Filters which registered image sizes receive next-gen variants.
-				 *
-				 * Un'installazione tipica registra 12-18 tagli, quindi fino a ~38 encoding per
-				 * upload: su hosting condiviso con WP-Cron è la causa più comune di timeout a
-				 * metà lavoro. Buona parte è comunque sprecata, perché transform_img_to_picture()
-				 * usa solo i candidati presenti nello srcset dell'<img>, e il core esclude dallo
-				 * srcset i tagli con proporzioni diverse (es. thumbnail ritagliata 150x150).
-				 *
-				 * Default: tutti i tagli, per non alterare il comportamento esistente.
-				 *
-				 * @param string[] $size_keys     Size keys to convert.
-				 * @param int      $attachment_id Attachment ID.
-				 * @param array    $metadata      Attachment metadata.
-				 */
-				$target_sizes = (array) apply_filters(
-					'firepunch_variant_image_sizes',
-					array_keys( $metadata['sizes'] ),
-					$attachment_id,
-					$metadata
+		foreach ( $this->get_source_files( $metadata ) as $size => $file ) {
+			if ( 'full' === $size || in_array( $size, $selected, true ) ) {
+				$path = trailingslashit( $uploads['basedir'] ) . $file;
+				$plan[ $file ] = array(
+					'webp' => $this->get_variant_quality( 'image/webp', $path ),
+					'avif' => $this->get_variant_quality( 'image/avif', $path ),
 				);
-
-				// Per i tagli esclusi dal filtro non generiamo nulla, ma with_variant_keys()
-				// registra comunque le varianti già presenti su disco: le chiavi devono
-				// restare complete, altrimenti has_complete_variant_keys() resterebbe falsa
-				// e il frontend riscansionerebbe a ogni richiesta.
-				foreach ( $metadata['sizes'] as $size_key => $size ) {
-					if ( ! empty( $size['file'] ) && in_array( $size_key, $target_sizes, true ) ) {
-						$this->generate_variants_for_file( $base_dir . $size['file'] );
-					}
-				}
 			}
-
-			// Le conversioni possono durare minuti: rileggiamo i metadati grezzi invece di
-			// riscrivere lo snapshot preso all'inizio, che cancellerebbe le modifiche fatte
-			// nel frattempo da altri (editor immagini, plugin di offload, rigenerazioni).
-			wp_cache_delete( $attachment_id, 'post_meta' );
-			$stored = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
-
-			if ( ! is_array( $stored ) || empty( $stored['file'] ) || $stored['file'] !== $metadata['file'] ) {
-				// L'immagine è stata sostituita durante la conversione: handle_metadata_update()
-				// ha già accodato un job per i file nuovi, questo non ha più nulla da salvare.
-				$this->clear_pending_marker( $attachment_id );
-				return;
-			}
-
-			$updated = $this->with_variant_keys( $stored, $uploads['basedir'] );
-
-			if ( $updated !== $stored ) {
-				wp_update_attachment_metadata( $attachment_id, $updated );
-			}
-
-			// Il ciclo è arrivato in fondo: nessun recupero necessario per questo allegato.
-			$this->clear_pending_marker( $attachment_id );
-		} finally {
-			// Ripristiniamo il filtro in ogni caso, anche in caso di errore.
-			add_filter( 'wp_get_attachment_metadata', array( $this, 'filter_attachment_metadata' ), 10, 2 );
 		}
+
+		return $plan;
+	}
+
+	private function plan_hash( $plan ) {
+		return hash(
+			'sha256',
+			wp_json_encode(
+				array(
+					$plan,
+					wp_image_editor_supports( array( 'mime_type' => 'image/webp' ) ),
+					wp_image_editor_supports( array( 'mime_type' => 'image/avif' ) ),
+				)
+			)
+		);
 	}
 
 	/**
-	 * Generates WebP and AVIF variants for a specific filepath.
-	 *
-	 * @param string $filepath Absolute file path to the source image.
-	 * @return void
+	 * Saves a checkpoint if the job is still current. When a file was encoded,
+	 * publishing it and updating its state share the same short lock.
 	 */
-	private function generate_variants_for_file( $filepath ) {
-		if ( ! file_exists( $filepath ) ) {
-			return;
-		}
-
-		// I path arrivano dai metadati salvati nel database: prima di scriverci accanto
-		// verifichiamo che ricadano davvero dentro la cartella uploads, con la stessa
-		// protezione già applicata in fase di cancellazione.
-		if ( ! $this->is_inside_uploads( $filepath ) ) {
-			return;
-		}
-
-		$mime_type = wp_get_image_mime( $filepath );
-		if ( ! $mime_type ) {
-			return;
-		}
-
-		// Le GIF non producono varianti next-gen. Imagick e GD scrivono in WebP/AVIF il
-		// solo primo frame: dentro il <picture> il browser preferirebbe quella variante
-		// statica all'originale animato, perdendo l'animazione. Il controllo vale anche
-		// per i ritagli, che WordPress genera in GIF a loro volta.
-		if ( 'image/gif' === $mime_type ) {
-			return;
-		}
-
-		// Early Exit: Se le varianti esistono già, non inizializziamo alcun editor per risparmiare CPU/RAM
-		$webp_path = $filepath . '.webp';
-		$avif_path = $filepath . '.avif';
-
-		$needs_webp = ( 'image/webp' !== $mime_type && ! $this->has_fresh_variant( $filepath, $webp_path ) );
-		$needs_avif = ( 'image/avif' !== $mime_type && ! $this->has_fresh_variant( $filepath, $avif_path ) );
-
-		if ( ! $needs_webp && ! $needs_avif ) {
-			return;
-		}
-
-		// Una variante più vecchia della sorgente appartiene a un'altra immagine (file
-		// sostituito con lo stesso nome, es. Enable Media Replace): la togliamo subito, così
-		// se la nuova conversione fallisce non resta online la foto precedente.
-		foreach ( array( $needs_webp ? $webp_path : '', $needs_avif ? $avif_path : '' ) as $stale_path ) {
-			if ( $stale_path && file_exists( $stale_path ) ) {
-				wp_delete_file( $stale_path );
-			}
-		}
-
-		// Alziamo il limite di memoria PRIMA di caricare l'immagine, non solo nel ramo GD:
-		// è l'editor primario a leggere per primo il file, ed è lì che una PNG molto grande
-		// può esaurire la memoria. wp_raise_memory_limit() è idempotente.
-		wp_raise_memory_limit( 'image' );
-
-		// Editor primario (WordPress sceglierà Imagick se disponibile, ottimo per WebP/PNG)
-		$editor = wp_get_image_editor( $filepath );
-
-		if ( is_wp_error( $editor ) ) {
-			return;
-		}
-
-		$supports_webp = $editor->supports_mime_type( 'image/webp' );
-		$supports_avif = $editor->supports_mime_type( 'image/avif' );
-
-		$webp_missing_after_save = false;
-		// WebP generation con Editor Primario (es. Imagick)
-		if ( $needs_webp && $supports_webp ) {
-			$webp_missing_after_save = $this->save_variant( $editor, $filepath, $webp_path, 'image/webp', 'WebP' );
-		}
-
-		// AVIF generation con Editor Primario (se lo supporta nativamente)
-		if ( $needs_avif && $supports_avif ) {
-			// Dopo save() l'editor può riferirsi al WebP. Se è stato scartato, GD
-			// tenterebbe di leggerlo mentre imposta la qualità per l'AVIF.
-			if ( $webp_missing_after_save ) {
-				unset( $editor );
-				$editor = wp_get_image_editor( $filepath );
-				if ( is_wp_error( $editor ) ) {
-					return;
-				}
-			}
-
-			$this->save_variant( $editor, $filepath, $avif_path, 'image/avif', 'AVIF' );
-		}
-
-		// MOTORE IBRIDO: Se l'editor primario (es. Imagick) NON supporta AVIF, passiamo la palla a GD
-		if ( $needs_avif && ! $supports_avif ) {
-			if ( ! class_exists( 'WP_Image_Editor_GD' ) ) {
-				require_once ABSPATH . WPINC . '/class-wp-image-editor.php';
-				require_once ABSPATH . WPINC . '/class-wp-image-editor-gd.php';
-			}
-
-			// Se GD è disponibile sul server e ha il modulo AVIF abilitato
-			if ( WP_Image_Editor_GD::test() && WP_Image_Editor_GD::supports_mime_type( 'image/avif' ) ) {
-
-				// Il limite di memoria è già stato alzato prima di istanziare l'editor primario.
-				$gd_editor = new WP_Image_Editor_GD( $filepath );
-
-				if ( ! is_wp_error( $gd_editor->load() ) ) {
-					// GD salverà l'AVIF per JPG e PNG normali.
-					// Se è una PNG indicizzata e GD fallisce, restituirà un WP_Error senza
-					// mandare in crash il sito, e il WebP (già salvato da Imagick) funzionerà.
-					$this->save_variant( $gd_editor, $filepath, $avif_path, 'image/avif', 'AVIF (GD)' );
-				}
-			}
-		}
-	}
-
-	/**
-	 * Saves one variant with the plugin's own compression quality.
-	 *
-	 * Chiamare $editor->set_quality() prima di save() non basta: quando il formato di
-	 * uscita è diverso da quello sorgente, WP_Image_Editor::get_output_format() richiama
-	 * set_quality() senza argomenti, che riporta la qualità al default del core (82 per
-	 * AVIF, 86 per WebP) passando per wp_editor_set_quality. Quel filtro è quindi l'unico
-	 * punto che il core rispetta: lo agganciamo per la sola durata del salvataggio, alla
-	 * priorità più alta e solo per il mime di destinazione, così i filtri di altri plugin
-	 * sulla qualità JPEG del sito restano intatti.
-	 *
-	 * @param WP_Image_Editor $editor       Loaded image editor.
-	 * @param string          $source_path  Absolute path to the source image.
-	 * @param string          $variant_path Absolute path of the variant to write.
-	 * @param string          $mime_type    Target mime type.
-	 * @param string          $label        Format label, used in the debug log.
-	 * @return bool Whether a successful save left no variant file on disk.
-	 */
-	private function save_variant( $editor, $source_path, $variant_path, $mime_type, $label ) {
-		$quality = $this->get_variant_quality( $mime_type, $source_path );
-
-		$force_quality = static function ( $value, $requested_mime ) use ( $mime_type, $quality ) {
-			return $requested_mime === $mime_type ? $quality : $value;
-		};
-
-		add_filter( 'wp_editor_set_quality', $force_quality, PHP_INT_MAX, 2 );
-
-		try {
-			$saved = $editor->save( $variant_path, $mime_type );
-		} finally {
-			remove_filter( 'wp_editor_set_quality', $force_quality, PHP_INT_MAX );
-		}
-
-		return $this->handle_saved_variant( $saved, $variant_path, $source_path, $label );
-	}
-
-	/**
-	 * Whether a usable variant exists and was generated from the current source file.
-	 *
-	 * Il solo controllo di esistenza non basta: se il file sorgente viene sostituito
-	 * mantenendo lo stesso nome, la variante su disco mostra ancora l'immagine precedente.
-	 *
-	 * @param string $source_path  Absolute path to the source image.
-	 * @param string $variant_path Absolute path to the variant.
-	 * @return bool
-	 */
-	private function has_fresh_variant( $source_path, $variant_path ) {
-		if ( ! file_exists( $variant_path ) || ! filesize( $variant_path ) ) {
+	private function checkpoint( $id, $state, $file = '', $source = '', $format = '', $result = null ) {
+		$lock = $this->acquire_lock( 'state' );
+		if ( false === $lock ) {
 			return false;
 		}
 
-		$source_mtime = file_exists( $source_path ) ? filemtime( $source_path ) : false;
+		try {
+			$current = $this->get_state( $id, true );
+			if ( ( $current['revision'] ?? '' ) !== $state['revision'] || ! empty( $current['deleted'] ) ) {
+				return false;
+			}
 
-		return false === $source_mtime || filemtime( $variant_path ) >= $source_mtime;
+			if ( '' !== $source ) {
+				$temporary = $current['temporary'] ?? '';
+				$target    = $source . '.' . $format;
+
+				if ( $state['files'][ $file ]['stamp'] !== $this->source_stamp( $source ) ) {
+					$state['status']   = 'queued';
+					$state['files']    = array();
+					$state['attempts'] = 0;
+					$state['force']    = true;
+				} else {
+					// Both paths are next to the validated source, on the same filesystem.
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename, WordPress.PHP.NoSilencedErrors.Discouraged
+					if ( is_int( $result ) && $result > 0 && $temporary && ! @rename( $temporary, $target ) ) {
+						$result = new WP_Error( 'firepunch_publish', __( 'Could not publish the converted file.', 'firepunch-images-for-acf' ) );
+					}
+
+					if ( is_wp_error( $result ) ) {
+						$state['error'] = $result->get_error_message();
+					}
+
+					if ( ( 0 === $result || ( $state['force'] && is_wp_error( $result ) ) ) && is_file( $target ) ) {
+						wp_delete_file( $target );
+					}
+
+					$state['files'][ $file ][ $format ] = is_int( $result ) ? $result : 0;
+					$state['attempts'] = 1;
+				}
+
+				$state['temporary'] = '';
+				if ( $temporary && is_file( $temporary ) ) {
+					wp_delete_file( $temporary );
+				}
+			}
+
+			$state['updated'] = time();
+			return update_post_meta( $id, self::STATE_META, $state ) ? $state : false;
+		} finally {
+			$this->release_lock( $lock );
+		}
 	}
 
 	/**
-	 * Returns the metadata with variant keys set from the files on disk.
-	 *
-	 * Ogni chiave nomina la variante del file accanto a cui si trova, o è vuota se la
-	 * variante manca o è più vecchia della sorgente.
-	 *
-	 * @param array  $metadata Attachment metadata.
-	 * @param string $basedir  Uploads base directory.
-	 * @return array
+	 * Runs WebP across all sizes before AVIF. Each completed encode is
+	 * checkpointed, including intentional skips, so a retry can resume.
 	 */
-	private function with_variant_keys( $metadata, $basedir ) {
-		$original = $basedir . '/' . $metadata['file'];
-		$base_dir = trailingslashit( dirname( $original ) );
+	private function process_attachment( $id, $deadline ) {
+		$state = $this->get_state( $id, true );
+		if ( ! in_array( $state['status'] ?? '', array( 'queued', 'processing' ), true ) || ! $this->is_convertible_attachment( $id ) ) {
+			return;
+		}
+
+		$metadata = wp_get_attachment_metadata( $id, true );
+		if ( empty( $metadata['file'] ) ) {
+			if ( ! empty( $state['layout'] ) && time() - $state['updated'] < MINUTE_IN_SECONDS ) {
+				return;
+			}
+			$state['status'] = 'skipped';
+			$state['error']  = __( 'Attachment image metadata is missing.', 'firepunch-images-for-acf' );
+			$this->checkpoint( $id, $state );
+			return;
+		}
+		$layout = $this->get_source_files( $metadata );
+		if ( ! empty( $state['layout'] ) && $layout !== $state['layout'] ) {
+			// A pre-save hook can queue a layout before WordPress commits it.
+			if ( time() - $state['updated'] < MINUTE_IN_SECONDS ) {
+				return;
+			}
+			$state['files'] = array();
+		}
+		$state['layout'] = $layout;
+
+		if ( ! empty( $state['temporary'] ) && is_file( $state['temporary'] ) && $this->is_inside_uploads( $state['temporary'] ) ) {
+			wp_delete_file( $state['temporary'] );
+		}
+		$state['temporary'] = '';
+
+		if ( $state['attempts'] >= self::MAX_ATTEMPTS ) {
+			$state['status'] = 'failed';
+			$state['error']  = __( 'Conversion stopped repeatedly before completing.', 'firepunch-images-for-acf' );
+			$this->checkpoint( $id, $state );
+			return;
+		}
+
+		$uploads = wp_get_upload_dir();
+		$plan    = $this->conversion_plan( $id, $metadata, $uploads );
+		$hash    = $this->plan_hash( $plan );
+		if ( isset( $state['hash'] ) && $state['hash'] !== $hash ) {
+			$state['force'] = true;
+			$state['files'] = array();
+		}
+		if ( ! empty( $state['prior_hash'] ) && $state['prior_hash'] !== $hash && $state['prior_layout'] === $layout ) {
+			$state['force'] = true;
+		}
+		$state['hash']   = $hash;
+		$state['status'] = 'processing';
+		++$state['attempts'];
+
+		if ( ! $this->checkpoint( $id, $state ) ) {
+			return;
+		}
 
 		foreach ( array( 'webp', 'avif' ) as $format ) {
-			$metadata[ $format . '_file' ] = $this->has_fresh_variant( $original, $original . '.' . $format ) ? $metadata['file'] . '.' . $format : '';
+			foreach ( $plan as $file => $qualities ) {
+				$path  = trailingslashit( $uploads['basedir'] ) . $file;
+				$stamp = $this->source_stamp( $path );
 
-			if ( empty( $metadata['sizes'] ) || ! is_array( $metadata['sizes'] ) ) {
-				continue;
-			}
-
-			foreach ( $metadata['sizes'] as $size_key => $size ) {
-				if ( empty( $size['file'] ) ) {
+				if ( isset( $state['files'][ $file ] ) && $stamp !== $state['files'][ $file ]['stamp'] ) {
+					$state['files']    = array();
+					$state['attempts'] = 0;
+					$state['status']   = 'queued';
+					$state['force']    = true;
+					$this->checkpoint( $id, $state );
+					return;
+				}
+				if ( isset( $state['files'][ $file ][ $format ] ) ) {
 					continue;
 				}
 
-				$size_path = $base_dir . $size['file'];
+				if ( microtime( true ) >= $deadline ) {
+					$state['status']   = 'queued';
+					$state['attempts'] = 0;
+					$this->checkpoint( $id, $state );
+					return;
+				}
 
-				$metadata['sizes'][ $size_key ][ $format . '_file' ] = $this->has_fresh_variant( $size_path, $size_path . '.' . $format ) ? $size['file'] . '.' . $format : '';
+				$state['files'][ $file ]['stamp'] = $stamp;
+				$state['files'][ $file ]['bytes'] = $stamp['size'] ?? 0;
+				$state['temporary']              = '';
+				$result                          = 0;
+				$target                          = $path . '.' . $format;
+
+				if ( empty( $stamp ) ) {
+					$state['error'] = __( 'One or more source files are unavailable in local uploads.', 'firepunch-images-for-acf' );
+					$state['files'][ $file ][ $format ] = 0;
+					continue;
+				}
+
+				$fresh = $this->has_fresh_variant( $path, $target );
+				if ( ! $state['force'] && $fresh ) {
+					$result = (int) filesize( $target );
+				} else {
+					$state['temporary'] = dirname( $path ) . '/.firepunch-' . wp_generate_uuid4() . '.' . $format;
+					if ( ! $this->checkpoint( $id, $state ) ) {
+						return;
+					}
+
+					// A stale sibling must not remain available after a failed regeneration.
+					if ( ! $fresh && is_file( $target ) ) {
+						wp_delete_file( $target );
+					}
+					$result = $this->encode_variant( $path, $state['temporary'], $format, $qualities[ $format ], $stamp['size'] );
+				}
+
+				$temporary = $state['temporary'];
+				$state     = $this->checkpoint( $id, $state, $file, $path, $format, $result );
+				if ( $temporary && is_file( $temporary ) ) {
+					wp_delete_file( $temporary );
+				}
+				if ( false === $state || 'queued' === $state['status'] ) {
+					return;
+				}
 			}
 		}
 
-		return $metadata;
+		$has_variants = array_sum( array_column( $state['files'], 'webp' ) ) || array_sum( array_column( $state['files'], 'avif' ) );
+		$state['status'] = ! empty( $state['error'] ) ? 'failed' : ( $has_variants ? 'done' : 'skipped' );
+		unset( $state['prior_hash'], $state['prior_layout'] );
+		$state['force']    = false;
+		$state['attempts'] = 0;
+		$this->checkpoint( $id, $state );
+	}
+
+	private function source_stamp( $path ) {
+		clearstatcache( true, $path );
+		if ( ! $this->is_inside_uploads( $path ) || ! is_file( $path ) || is_link( $path ) ) {
+			return array();
+		}
+		// An editor or media replacement can unlink the source between these calls.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		$stat = @stat( $path );
+		return $stat ? array_intersect_key( $stat, array_flip( array( 'ino', 'size', 'mtime', 'ctime' ) ) ) : array();
+	}
+
+	private function has_fresh_variant( $source, $variant ) {
+		clearstatcache( true, $variant );
+		return is_file( $variant ) && ! is_link( $variant ) && filesize( $variant ) > 0
+			&& is_file( $source ) && filemtime( $variant ) >= filemtime( $source )
+			&& filesize( $variant ) < filesize( $source )
+			&& 'image/' . pathinfo( $variant, PATHINFO_EXTENSION ) === wp_get_image_mime( $variant );
+	}
+
+	/**
+	 * Encodes to a temporary file. The worker publishes only smaller, valid output.
+	 *
+	 * @return int|WP_Error Output bytes, zero for an intentional skip, or an error.
+	 */
+	private function encode_variant( $source, $temporary, $format, $quality, $source_bytes ) {
+		$input = wp_get_image_mime( $source );
+		$mime  = 'image/' . $format;
+		if ( ! $input || 'image/gif' === $input || $mime === $input || ! wp_image_editor_supports( array( 'mime_type' => $mime ) ) ) {
+			return 0;
+		}
+
+		wp_raise_memory_limit( 'image' );
+		$time_limit = (int) ini_get( 'max_execution_time' );
+		if ( $time_limit > 0 && function_exists( 'set_time_limit' ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Squiz.PHP.DiscouragedFunctions.Discouraged -- Reset the available time for this encode on hosts that permit it.
+			@set_time_limit( max( $time_limit, self::RUN_SECONDS + 5 ) );
+		}
+		$editor = wp_get_image_editor( $source );
+		if ( is_wp_error( $editor ) ) {
+			return $editor;
+		}
+
+		if ( ! $editor->supports_mime_type( $mime ) ) {
+			// Imagick may support the input and WebP while AVIF is only available in GD.
+			unset( $editor );
+			if ( ! WP_Image_Editor_GD::test() || ! WP_Image_Editor_GD::supports_mime_type( $mime ) ) {
+				return 0;
+			}
+			$editor = new WP_Image_Editor_GD( $source );
+			$loaded = $editor->load();
+			if ( is_wp_error( $loaded ) ) {
+				return $loaded;
+			}
+		}
+
+		$force_quality = static function ( $value, $requested_mime ) use ( $mime, $quality ) {
+			return $requested_mime === $mime ? $quality : $value;
+		};
+		// Keep the requested output type even when a site remaps JPEG or PNG in core.
+		$keep_mime = static fn() => array();
+
+		add_filter( 'wp_editor_set_quality', $force_quality, PHP_INT_MAX, 2 );
+		add_filter( 'image_editor_output_format', $keep_mime, PHP_INT_MAX );
+		try {
+			$saved = $editor->save( $temporary, $mime );
+		} finally {
+			remove_filter( 'image_editor_output_format', $keep_mime, PHP_INT_MAX );
+			remove_filter( 'wp_editor_set_quality', $force_quality, PHP_INT_MAX );
+		}
+
+		if ( is_wp_error( $saved ) ) {
+			return $saved;
+		}
+		clearstatcache( true, $temporary );
+		if ( ! is_file( $temporary ) || ! filesize( $temporary ) || $mime !== wp_get_image_mime( $temporary ) ) {
+			return new WP_Error( 'firepunch_encode', __( 'The encoder did not produce a valid image.', 'firepunch-images-for-acf' ) );
+		}
+		$bytes = filesize( $temporary );
+		return $bytes < $source_bytes ? $bytes : 0;
+	}
+
+	/**
+	 * Queries image IDs for queue selection, library scanning and diagnostics.
+	 *
+	 * The explicit status field in the serialized state keeps queue selection
+	 * in one postmeta record with its corresponding checkpoint.
+	 */
+	private function query_images( $limit, $after = 0, $statuses = array(), $count = false ) {
+		$args = array(
+			'post_type'              => 'attachment',
+			'post_status'            => 'inherit',
+			'post_mime_type'         => 'image',
+			'posts_per_page'         => $limit,
+			'fields'                 => 'ids',
+			'orderby'                => 'ID',
+			'order'                  => 'ASC',
+			'no_found_rows'          => ! $count,
+			'cache_results'          => false,
+			'update_post_meta_cache' => false,
+			'update_post_term_cache' => false,
+		);
+
+		if ( $statuses ) {
+			// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+			$args['meta_query'] = array( 'relation' => 'OR' );
+			foreach ( $statuses as $status ) {
+				$args['meta_query'][] = array(
+					'key'     => self::STATE_META,
+					// Match a complete serialized key/value pair, including its type and length.
+					'value'   => sprintf( 's:6:"status";s:%d:"%s";', strlen( $status ), $status ),
+					'compare' => 'LIKE',
+				);
+			}
+		}
+
+		$query = new WP_Query();
+		$where = static function ( $sql, $current ) use ( $query, $after ) {
+			if ( $query !== $current ) {
+				return $sql;
+			}
+			global $wpdb;
+			return $sql . $wpdb->prepare(
+				" AND {$wpdb->posts}.ID > %d AND {$wpdb->posts}.post_mime_type NOT IN (%s, %s)",
+				$after,
+				'image/gif',
+				'image/svg+xml'
+			);
+		};
+
+		add_filter( 'posts_where', $where, 10, 2 );
+		try {
+			$query->query( $args );
+		} finally {
+			remove_filter( 'posts_where', $where, 10 );
+		}
+		return $query;
+	}
+
+	/**
+	 * Walks older libraries in bounded batches. Subsequent sweeps pick up
+	 * changed filter settings, replaced sources and removed variants.
+	 */
+	private function scan_library_batch( $deadline ) {
+		$scan = get_option( self::SCAN_OPTION );
+		if ( ! is_array( $scan ) ) {
+			// On upgrade, the durable scan takes over work left with the old schedulers.
+			self::clear_schedule( array( self::LEGACY_JOB, self::LEGACY_RECOVERY ) );
+			$scan = array( 'after' => 0, 'next' => 0, 'manual' => false );
+			add_option( self::SCAN_OPTION, $scan, '', false );
+		}
+
+		if ( $scan['next'] > time() ) {
+			return;
+		}
+
+		$ids = $this->query_images( 25, $scan['after'] )->posts;
+		if ( $ids ) {
+			update_meta_cache( 'post', $ids );
+		}
+		$after = $scan['after'];
+		foreach ( $ids as $id ) {
+			if ( microtime( true ) >= $deadline ) {
+				break;
+			}
+			$this->maybe_enqueue_library_image( $id, false, $scan['manual'] );
+			$after = (int) $id;
+		}
+
+		$complete = ! $ids || ( count( $ids ) < 25 && $after === (int) end( $ids ) );
+		$next     = $complete
+			? array( 'after' => 0, 'next' => time() + DAY_IN_SECONDS, 'manual' => false )
+			: array( 'after' => $after, 'next' => 0, 'manual' => $scan['manual'] );
+
+		$lock = $this->acquire_lock( 'state' );
+		if ( false !== $lock ) {
+			try {
+				wp_cache_delete( self::SCAN_OPTION, 'options' );
+				if ( get_option( self::SCAN_OPTION ) === $scan ) {
+					update_option( self::SCAN_OPTION, $next, false );
+				}
+			} finally {
+				$this->release_lock( $lock );
+			}
+		}
+	}
+
+	private function maybe_enqueue_library_image( $id, $force = false, $retry = false ) {
+		$state  = $this->get_state( $id );
+		$status = $state['status'] ?? '';
+		if ( ! $force && in_array( $status, array( 'queued', 'processing' ), true ) ) {
+			return;
+		}
+		if ( $force || ! $state || ( $retry && 'failed' === $status ) ) {
+			$this->enqueue_attachment( $id, $force, array(), $state['revision'] ?? '' );
+			return;
+		}
+
+		$metadata = wp_get_attachment_metadata( $id, true );
+		if ( empty( $metadata['file'] ) ) {
+			return;
+		}
+
+		$uploads = wp_get_upload_dir();
+		$hash    = $this->plan_hash( $this->conversion_plan( $id, $metadata, $uploads ) );
+		if ( $hash !== ( $state['hash'] ?? '' ) || $this->get_source_files( $metadata ) !== ( $state['layout'] ?? array() ) ) {
+			$this->enqueue_attachment( $id, false, array(), $state['revision'] );
+			return;
+		}
+
+		foreach ( $state['files'] as $file => $entry ) {
+			$path = trailingslashit( $uploads['basedir'] ) . $file;
+			if ( $this->source_stamp( $path ) !== $entry['stamp'] ) {
+				$this->enqueue_attachment( $id, true, array(), $state['revision'] );
+				return;
+			}
+			foreach ( array( 'webp', 'avif' ) as $format ) {
+				if ( ! empty( $entry[ $format ] ) && ! $this->has_fresh_variant( $path, $path . '.' . $format ) ) {
+					$this->enqueue_attachment( $id, false, array(), $state['revision'] );
+					return;
+				}
+			}
+		}
+	}
+
+	public function start_library_conversion() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to convert the media library.', 'firepunch-images-for-acf' ), '', array( 'response' => 403 ) );
+		}
+		check_admin_referer( 'firepunch_convert_library' );
+
+		$lock = $this->acquire_lock( 'state' );
+		if ( false === $lock ) {
+			wp_die( esc_html__( 'The uploads directory is unavailable for conversion.', 'firepunch-images-for-acf' ) );
+		}
+		try {
+			wp_cache_delete( self::SCAN_OPTION, 'options' );
+			$scan = get_option( self::SCAN_OPTION );
+			if ( empty( $scan['manual'] ) ) {
+				update_option( self::SCAN_OPTION, array( 'after' => 0, 'next' => 0, 'manual' => true ), false );
+			}
+		} finally {
+			$this->release_lock( $lock );
+		}
+		$this->wake_worker();
+		wp_safe_redirect( admin_url( 'options-general.php?page=firepunch-images-for-acf' ) );
+		exit;
+	}
+
+	public function add_media_column( $columns ) {
+		$columns['firepunch'] = __( 'FirePunch', 'firepunch-images-for-acf' );
+		return $columns;
+	}
+
+	public function render_media_column( $column, $id ) {
+		if ( 'firepunch' !== $column || ! $this->is_convertible_attachment( $id ) ) {
+			return;
+		}
+
+		$state = $this->get_state( $id );
+		echo esc_html( $this->conversion_status_label( $state['status'] ?? '' ) );
+
+		if ( ! empty( $state['files'] ) ) {
+			foreach ( array( 'webp' => 'WebP', 'avif' => 'AVIF' ) as $format => $label ) {
+				$source_bytes  = 0;
+				$variant_bytes = 0;
+				foreach ( $state['files'] as $file ) {
+					if ( ! empty( $file[ $format ] ) ) {
+						$source_bytes  += $file['bytes'];
+						$variant_bytes += $file[ $format ];
+					}
+				}
+				if ( $source_bytes ) {
+					printf(
+						'<br>%s',
+						esc_html(
+							sprintf(
+								/* translators: 1: image format, 2: percentage saved across the sizes that have a variant. */
+								__( '%1$s · %2$s%% smaller', 'firepunch-images-for-acf' ),
+								$label,
+								number_format_i18n( 100 * ( 1 - $variant_bytes / $source_bytes ), 1 )
+							)
+						)
+					);
+				}
+			}
+		}
+
+		if ( ! empty( $state['error'] ) && current_user_can( 'manage_options' ) ) {
+			echo '<br>' . esc_html( $state['error'] );
+		}
+	}
+
+	private function conversion_status_label( $status ) {
+		return match ( $status ) {
+			'queued'     => __( 'Queued', 'firepunch-images-for-acf' ),
+			'processing' => __( 'Processing', 'firepunch-images-for-acf' ),
+			'done'       => __( 'Converted', 'firepunch-images-for-acf' ),
+			'failed'     => __( 'Failed', 'firepunch-images-for-acf' ),
+			'skipped'    => __( 'Skipped', 'firepunch-images-for-acf' ),
+			default      => __( 'Awaiting scan', 'firepunch-images-for-acf' ),
+		};
+	}
+
+	private function render_library_conversion() {
+		$total = $this->query_images( 1, 0, array(), true )->found_posts;
+		$rows  = array();
+		foreach ( array( 'queued', 'processing', 'done', 'failed', 'skipped' ) as $status ) {
+			$rows[ $status ] = (int) $this->query_images( 1, 0, array( $status ), true )->found_posts;
+		}
+		$scan = get_option( self::SCAN_OPTION );
+		?>
+		<h2><?php esc_html_e( 'Media library conversion', 'firepunch-images-for-acf' ); ?></h2>
+		<p><?php esc_html_e( 'View the counts below for this site. Reload this page to update progress, or open the Media Library to see formats and savings for each image.', 'firepunch-images-for-acf' ); ?></p>
+		<ul>
+			<?php foreach ( $rows + array( '' => max( 0, $total - array_sum( $rows ) ) ) as $status => $count ) : ?>
+				<li><?php echo esc_html( $this->conversion_status_label( $status ) ); ?> <strong><?php echo esc_html( number_format_i18n( $count ) ); ?></strong></li>
+			<?php endforeach; ?>
+		</ul>
+		<?php if ( ! empty( $scan['manual'] ) ) : ?>
+			<p><?php esc_html_e( 'Library scan in progress.', 'firepunch-images-for-acf' ); ?></p>
+		<?php else : ?>
+			<form action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" method="post">
+				<input type="hidden" name="action" value="firepunch_convert_library">
+				<?php
+				wp_nonce_field( 'firepunch_convert_library' );
+				submit_button( __( 'Convert library and retry failed images', 'firepunch-images-for-acf' ), 'secondary' );
+				?>
+			</form>
+		<?php endif; ?>
+		<?php
+	}
+
+	/**
+	 * Converts media in the foreground, including sites with WP-Cron disabled.
+	 *
+	 * ## OPTIONS
+	 *
+	 * [--missing]
+	 * : Convert missing or outdated variants and retry failures. This is the default.
+	 *
+	 * [--all]
+	 * : Re-encode eligible files even if current variants are available.
+	 *
+	 * [--ids=<ids>]
+	 * : Limit conversion to a comma-separated list of attachment IDs.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     wp firepunch convert --missing
+	 *     wp firepunch convert --all --ids=42,91
+	 */
+	public function cli_convert( $args, $options ) {
+		$force = isset( $options['all'] );
+		if ( $force && isset( $options['missing'] ) ) {
+			WP_CLI::error( 'Use either --missing or --all.' );
+		}
+		if ( isset( $options['ids'] ) && ! preg_match( '/^[1-9][0-9]*(?:,[1-9][0-9]*)*$/D', $options['ids'] ) ) {
+			WP_CLI::error( 'Pass attachment IDs as positive integers separated by commas.' );
+		}
+
+		$ids    = isset( $options['ids'] ) ? array_unique( array_map( 'intval', explode( ',', $options['ids'] ) ) ) : null;
+		$after  = 0;
+		$failed = 0;
+		do {
+			$batch = $ids ?? $this->query_images( 25, $after )->posts;
+			foreach ( $batch as $id ) {
+				if ( ! $this->is_convertible_attachment( $id ) ) {
+					WP_CLI::warning( sprintf( 'Attachment %d is ineligible.', $id ) );
+					++$failed;
+					continue;
+				}
+				$this->maybe_enqueue_library_image( $id, $force, true );
+				$state = $this->get_state( $id, true );
+				while ( in_array( $state['status'] ?? '', array( 'queued', 'processing' ), true ) ) {
+					if ( ! $this->process_attachment_variants( $id ) ) {
+						$this->wake_worker();
+						break;
+					}
+					$updated = $this->get_state( $id, true );
+					if ( $updated === $state ) {
+						break;
+					}
+					$state = $updated;
+				}
+				if ( in_array( $state['status'] ?? '', array( 'done', 'skipped' ), true ) ) {
+					WP_CLI::log( sprintf( '%d %s', $id, $this->conversion_status_label( $state['status'] ) ) );
+				} else {
+					WP_CLI::warning( sprintf( '%d %s', $id, $state['error'] ?? $this->conversion_status_label( $state['status'] ?? '' ) ) );
+					++$failed;
+				}
+			}
+			$after = (int) end( $batch );
+		} while ( null === $ids && count( $batch ) === 25 );
+
+		if ( $failed ) {
+			WP_CLI::error( sprintf( '%d attachment(s) did not finish conversion.', $failed ) );
+		}
+		WP_CLI::success( 'Media conversion finished.' );
 	}
 
 	/**
@@ -776,312 +1012,6 @@ class MB_AVIF_WebP_Optimizer {
 		return max( 1, min( 100, $quality ) );
 	}
 
-	/**
-	 * Validates the outcome of a variant save.
-	 *
-	 * @param array|WP_Error $saved       Return value of WP_Image_Editor::save().
-	 * @param string         $fallback    Intended variant path.
-	 * @param string         $source_path Absolute path to the source image.
-	 * @param string         $label       Format label, used in the debug log.
-	 * @return bool Whether a successful save left no variant file on disk.
-	 */
-	private function handle_saved_variant( $saved, $fallback, $source_path, $label ) {
-		if ( is_wp_error( $saved ) ) {
-			// Un errore dell'encoder non deve interrompere nulla, ma senza tracciarlo
-			// "formato non supportato" e "conversione fallita" restano indistinguibili,
-			// anche nella pagina di diagnostica il cui scopo è proprio distinguerli.
-			if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-				error_log(
-					sprintf(
-						'FirePunch: %s conversion failed for %s — %s',
-						$label,
-						$source_path,
-						$saved->get_error_message()
-					)
-				);
-			}
-
-			return false;
-		}
-
-		// save() restituisce il path effettivamente scritto dal core, che un filtro
-		// image_editor_output_format può aver cambiato: non diamo per scontato il nostro.
-		$variant_path = ( is_array( $saved ) && ! empty( $saved['path'] ) ) ? $saved['path'] : $fallback;
-
-		$this->keep_only_if_smaller( $variant_path, $source_path );
-		return ! file_exists( $variant_path );
-	}
-
-	/**
-	 * Keeps a freshly generated variant only when it is genuinely lighter than its source.
-	 *
-	 * Sostituisce i vecchi controlli sul file a 0 byte, coprendo lo stesso fallimento
-	 * silenzioso dell'encoder e in più scartando le varianti inutili: su PNG piccole,
-	 * loghi, icone e ritagli minuscoli AVIF e WebP possono superare il peso
-	 * dell'originale, e in quel caso il browser sceglierebbe comunque il <source>
-	 * next-gen scaricando più byte del file di partenza.
-	 *
-	 * @param string $variant_path Absolute path to the generated variant.
-	 * @param string $source_path  Absolute path to the source image.
-	 * @return void
-	 */
-	private function keep_only_if_smaller( $variant_path, $source_path ) {
-		// Imagick e GD scrivono tramite le rispettive librerie C, non attraverso gli
-		// stream di PHP: azzeriamo la stat cache per non rileggere l'esito del
-		// file_exists() eseguito su questo stesso path prima della conversione.
-		clearstatcache( true, $variant_path );
-
-		if ( ! file_exists( $variant_path ) ) {
-			return;
-		}
-
-		$variant_size = filesize( $variant_path );
-		$source_size  = filesize( $source_path );
-
-		// 0 byte = encoder fallito in silenzio. >= sorgente = variante controproducente.
-		// Se il peso dell'originale non è leggibile non abbiamo un termine di confronto:
-		// teniamo la variante, limitandoci a scartare i file vuoti.
-		if ( ! $variant_size || ( $source_size && $variant_size >= $source_size ) ) {
-			wp_delete_file( $variant_path );
-		}
-	}
-
-	/**
-	 * Metadata Hook: Dynamically enrich metadata with ghost files info on-the-fly.
-	 *
-	 * @param array $metadata      Attachment metadata.
-	 * @param int   $attachment_id Attachment ID.
-	 * @return array
-	 */
-	public function filter_attachment_metadata( $metadata, $attachment_id ) {
-		if ( empty( $metadata ) || empty( $metadata['file'] ) ) {
-			return $metadata;
-		}
-
-		// Se le chiavi sono già impostate (anche se stringhe vuote), evitiamo qualsiasi controllo sul File System.
-		// Il controllo copre anche i tagli intermedi: se il tema registra una nuova
-		// add_image_size() dopo la prima scansione, i ritagli aggiunti in seguito devono
-		// poter essere rilevati invece di restare esclusi per sempre dal <picture>.
-		if ( $this->has_complete_variant_keys( $metadata ) ) {
-			return $metadata;
-		}
-
-		// Guard di rientranza. Sostituisce la vecchia coppia remove_filter()/add_filter():
-		// modificare la lista degli hook mentre apply_filters() la sta iterando è fragile,
-		// e se il salvataggio andava in errore il filtro restava staccato per il resto
-		// del processo (con Action Scheduler, per tutto il batch).
-		if ( $this->persisting ) {
-			return $metadata;
-		}
-
-		$attachment_id = (int) $attachment_id;
-		if ( ! $attachment_id ) {
-			return $metadata;
-		}
-
-		// Memo di richiesta: wp_get_attachment_metadata() viene invocata più volte per la
-		// stessa immagine (image_downsize, wp_calculate_image_srcset, il nostro <picture>).
-		// Scansioniamo il disco una sola volta per allegato, per richiesta.
-		static $scanned = array();
-		if ( isset( $scanned[ $attachment_id ] ) ) {
-			return $this->merge_variant_keys( $metadata, $scanned[ $attachment_id ] );
-		}
-
-		// Altrimenti, si tratta di una vecchia immagine o non ancora migrata. Eseguiamo il controllo sul disco UNA SOLA VOLTA.
-		$uploads = wp_upload_dir();
-		if ( ! empty( $uploads['error'] ) ) {
-			return $metadata;
-		}
-
-		// Metadati con le chiavi lette dal disco: merge_variant_keys() ne prende solo quelle
-		// mancanti, quindi i valori già presenti restano intatti.
-		$variants = $this->with_variant_keys( $metadata, $uploads['basedir'] );
-
-		// Tetto al memo. In un processo lungo (wp media regenerate da WP-CLI, un batch di
-		// Action Scheduler) le voci si accumulerebbero senza limite, e ognuna contiene un
-		// sottoarray per ogni taglio registrato. Superata la soglia svuotiamo: è solo una
-		// cache di richiesta, perderla costa una riscansione, non un errore.
-		if ( count( $scanned ) >= 512 ) {
-			$scanned = array();
-		}
-
-		$scanned[ $attachment_id ] = $variants;
-
-		$metadata = $this->merge_variant_keys( $metadata, $variants );
-
-		// Accodiamo la scrittura senza eseguirla adesso: su una richiesta anonima questo
-		// filtro gira in mezzo al rendering, e una pagina con 30 immagini non ancora
-		// migrate produceva 30 UPDATE sincroni dentro il TTFB del visitatore. Il flush a
-		// shutdown persiste le stesse chiavi una sola volta per allegato, ma dopo che la
-		// risposta è stata inviata, e mantiene la GET idempotente lato utente.
-		if ( $this->can_persist_variant_keys( $attachment_id ) ) {
-			if ( empty( $this->pending_variant_writes ) ) {
-				add_action( 'shutdown', array( $this, 'flush_variant_writes' ), 100 );
-			}
-
-			$this->pending_variant_writes[ $attachment_id ] = $variants;
-		}
-
-		return $metadata;
-	}
-
-	/**
-	 * Persists the queued variant keys once the response has been sent.
-	 *
-	 * @return void
-	 */
-	public function flush_variant_writes() {
-		$pending                      = $this->pending_variant_writes;
-		$this->pending_variant_writes = array();
-
-		foreach ( $pending as $attachment_id => $variants ) {
-			// Il job asincrono può aver scritto le chiavi reali DOPO che questa richiesta
-			// ha già primato la meta cache del post: wp_get_attachment_metadata() passa da
-			// get_post_meta(), quindi a questo punto la cache è certamente calda e
-			// restituirebbe uno snapshot precedente alla conversione. Senza invalidarla
-			// riscriveremmo le stringhe vuote appena scansionate sopra varianti realmente
-			// presenti su disco, e has_complete_variant_keys() renderebbe l'errore
-			// permanente: quell'immagine non riceverebbe più il <picture>.
-			wp_cache_delete( $attachment_id, 'post_meta' );
-
-			// Scriviamo i metadati RAW letti dal database più le nostre chiavi, non l'array
-			// filtrato: altri plugin agganciati a questo stesso hook a priorità più bassa
-			// possono aver alterato i valori solo a runtime (es. riscrittura URL su CDN),
-			// e quelle modifiche non vanno rese permanenti al posto nostro.
-			$stored = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
-
-			if ( ! is_array( $stored ) || empty( $stored['file'] ) ) {
-				continue;
-			}
-
-			// merge_variant_keys() non sovrascrive le chiavi già presenti: se il job
-			// asincrono ha vinto la corsa, i suoi valori restano intatti.
-			$merged = $this->merge_variant_keys( $stored, $variants );
-
-			// Se il merge non ha aggiunto nulla, le chiavi erano già a posto nel database:
-			// evitiamo una UPDATE che update_post_meta() rifiuterebbe comunque.
-			if ( $merged === $stored ) {
-				continue;
-			}
-
-			$this->persisting = true;
-			try {
-				wp_update_attachment_metadata( $attachment_id, $merged );
-			} finally {
-				$this->persisting = false;
-			}
-		}
-	}
-
-	/**
-	 * Whether the metadata already carries the variant keys for the original and every size.
-	 *
-	 * @param array $metadata Attachment metadata.
-	 * @return bool
-	 */
-	private function has_complete_variant_keys( $metadata ) {
-		if ( ! isset( $metadata['webp_file'] ) || ! isset( $metadata['avif_file'] ) ) {
-			return false;
-		}
-
-		if ( empty( $metadata['sizes'] ) || ! is_array( $metadata['sizes'] ) ) {
-			return true;
-		}
-
-		foreach ( $metadata['sizes'] as $size_data ) {
-			// Consideriamo solo i tagli che la scansione è in grado di popolare: un'entry
-			// senza 'file' non riceverà mai le chiavi e non deve tenere i metadati
-			// eternamente "incompleti", innescando una riscansione a ogni richiesta.
-			if ( ! is_array( $size_data ) || empty( $size_data['file'] ) ) {
-				continue;
-			}
-
-			if ( ! isset( $size_data['webp_file'] ) || ! isset( $size_data['avif_file'] ) ) {
-				return false;
-			}
-		}
-
-		return true;
-	}
-
-	/**
-	 * Merges scanned variant keys into a metadata array without overwriting existing keys.
-	 *
-	 * Le chiavi vengono copiate solo se nominano lo stesso file: se tra la scansione e il
-	 * salvataggio l'immagine è stata modificata, le chiavi scansionate appartengono ai
-	 * file precedenti e non vanno attaccate a quelli nuovi.
-	 *
-	 * @param array $metadata Attachment metadata to enrich.
-	 * @param array $variants Metadata carrying the scanned keys, as built by with_variant_keys().
-	 * @return array
-	 */
-	private function merge_variant_keys( $metadata, $variants ) {
-		$keys = array( 'webp_file', 'avif_file' );
-
-		if ( isset( $metadata['file'], $variants['file'] ) && $metadata['file'] === $variants['file'] ) {
-			foreach ( $keys as $key ) {
-				if ( ! isset( $metadata[ $key ] ) && isset( $variants[ $key ] ) ) {
-					$metadata[ $key ] = $variants[ $key ];
-				}
-			}
-		}
-
-		if ( empty( $metadata['sizes'] ) || empty( $variants['sizes'] ) ) {
-			return $metadata;
-		}
-
-		foreach ( $variants['sizes'] as $size_key => $size_variants ) {
-			if ( ! isset( $metadata['sizes'][ $size_key ]['file'], $size_variants['file'] )
-				|| $metadata['sizes'][ $size_key ]['file'] !== $size_variants['file']
-			) {
-				continue;
-			}
-
-			foreach ( $keys as $key ) {
-				if ( ! isset( $metadata['sizes'][ $size_key ][ $key ] ) && isset( $size_variants[ $key ] ) ) {
-					$metadata['sizes'][ $size_key ][ $key ] = $size_variants[ $key ];
-				}
-			}
-		}
-
-		return $metadata;
-	}
-
-	/**
-	 * Whether the current request is allowed to persist the scanned variant keys.
-	 *
-	 * @param int $attachment_id Attachment ID.
-	 * @return bool
-	 */
-	private function can_persist_variant_keys( $attachment_id ) {
-		if ( wp_installing() ) {
-			return false;
-		}
-
-		// Con un object cache persistente (Redis/Memcached) wp_cache_add() è atomico e non
-		// tocca il database: impedisce a più visitatori simultanei sulla stessa immagine
-		// "fredda" di scrivere in parallelo la medesima riga (thundering herd).
-		if ( wp_using_ext_object_cache() ) {
-			return (bool) wp_cache_add( 'persist_' . $attachment_id, 1, 'mb_avif_locks', 5 * MINUTE_IN_SECONDS );
-		}
-
-		// Senza object cache persistente non esiste un lock atomico a costo zero. La
-		// scrittura resta comunque una sola per allegato: subito dopo, le chiavi sono
-		// presenti nei metadati e il filtro esce al controllo iniziale.
-		return true;
-	}
-
-	/**
-	 * Frontend Hook: Filter attachment <img> tag and wrap with <picture>.
-	 *
-	 * @param string       $html          The image HTML.
-	 * @param int          $attachment_id Image attachment ID.
-	 * @param string|array $size          Requested image size.
-	 * @param bool         $icon          Whether the attachment is an icon.
-	 * @param array        $attr          Image attributes.
-	 * @return string
-	 */
 	public function filter_attachment_image_html( $html, $attachment_id, $size, $icon, $attr ) {
 		// Il wrapper <picture> serve al rendering del tema. Altrove è inutile o dannoso:
 		// in wp-admin (libreria media, meta box) e nelle risposte REST del block editor
@@ -1155,7 +1085,7 @@ class MB_AVIF_WebP_Optimizer {
 			return $html;
 		}
 
-		$index = $this->get_variant_index( $metadata );
+		$index = $this->get_variant_index( $metadata, $attachment_id );
 
 		// Senza srcset l'unico candidato è il src, che può essere un taglio e non
 		// l'originale: va verificato con lo stesso indice, non con le chiavi dell'originale.
@@ -1227,7 +1157,18 @@ class MB_AVIF_WebP_Optimizer {
 	 * @param array $metadata Attachment metadata.
 	 * @return array Basename => array( 'avif' => bool, 'webp' => bool ). First occurrence wins.
 	 */
-	private function get_variant_index( $metadata ) {
+	private function get_variant_index( $metadata, $attachment_id ) {
+		$state = $this->get_state( $attachment_id );
+		if ( $state ) {
+			$index = array();
+			foreach ( $this->get_source_files( $metadata ) as $file ) {
+				$index[ wp_basename( $file ) ] = $state['files'][ $file ] ?? array();
+			}
+			return $index;
+		}
+
+		// During the upgrade scan, previously published variant keys remain readable.
+
 		$entries = array( array( $metadata['file'], $metadata ) );
 
 		if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
@@ -1367,6 +1308,28 @@ class MB_AVIF_WebP_Optimizer {
 	 * @return void
 	 */
 	public function cleanup_variants_on_delete( $attachment_id ) {
+		$lock = $this->acquire_lock( 'state' );
+		if ( false !== $lock ) {
+			try {
+				$state = $this->get_state( $attachment_id, true );
+				$temp  = $state['temporary'] ?? '';
+				update_post_meta(
+					$attachment_id,
+					self::STATE_META,
+					array(
+						'status'   => 'skipped',
+						'revision' => wp_generate_uuid4(),
+						'deleted'  => true,
+					)
+				);
+				if ( $temp && $this->is_inside_uploads( $temp ) && is_file( $temp ) ) {
+					wp_delete_file( $temp );
+				}
+			} finally {
+				$this->release_lock( $lock );
+			}
+		}
+
 		// Use original attachment metadata (to get sizes) and path
 		$metadata      = wp_get_attachment_metadata( $attachment_id );
 		$original_file = get_attached_file( $attachment_id );
@@ -1433,38 +1396,11 @@ class MB_AVIF_WebP_Optimizer {
 
 		$basedir = rtrim( $uploads['basedir'], '/\\' ) . '/';
 
-		// Percorsi ancora in uso secondo i nuovi metadati: non vanno mai toccati.
-		$current = array();
-		if ( ! empty( $new_metadata['file'] ) ) {
-			$current[ $basedir . $new_metadata['file'] ] = true;
-		}
-		if ( ! empty( $new_metadata['sizes'] ) ) {
-			$new_base = $basedir . dirname( $new_metadata['file'] ) . '/';
-			foreach ( $new_metadata['sizes'] as $size ) {
-				if ( ! empty( $size['file'] ) ) {
-					$current[ $new_base . $size['file'] ] = true;
-				}
-			}
-		}
-
-		// Percorsi registrati nei metadati precedenti.
-		$previous   = array();
-		$previous[] = $basedir . $stored['file'];
-
-		if ( ! empty( $stored['sizes'] ) ) {
-			$old_base = $basedir . dirname( $stored['file'] ) . '/';
-			foreach ( $stored['sizes'] as $size ) {
-				if ( ! empty( $size['file'] ) ) {
-					$previous[] = $old_base . $size['file'];
-				}
-			}
-		}
+		$current  = array_values( $this->get_source_files( $new_metadata ) );
+		$previous = array_diff( $this->get_source_files( $stored ), $current );
 
 		foreach ( $previous as $old_file ) {
-			// Ancora referenziato: lo lasciamo stare anche se il file fosse assente.
-			if ( isset( $current[ $old_file ] ) ) {
-				continue;
-			}
+			$old_file = $basedir . $old_file;
 
 			// Il sorgente esiste ancora: qualcosa potrebbe ancora puntarci, non tocchiamo
 			// le sue varianti. Cancelliamo solo quando l'originale è davvero sparito.
@@ -1863,6 +1799,8 @@ class MB_AVIF_WebP_Optimizer {
          }
          ?>
 
+			<?php $this->render_library_conversion(); ?>
+
 			<div class="notice <?php echo esc_attr( $summary_class ); ?>" style="max-width: 1080px; margin-top: 20px;">
 				<p><strong><?php echo esc_html( $summary_title ); ?></strong><br>
 				<?php echo esc_html( $summary_desc ); ?></p>
@@ -1877,9 +1815,11 @@ class MB_AVIF_WebP_Optimizer {
 // Instantiate singleton.
 MB_AVIF_WebP_Optimizer::get_instance();
 
-// Alla disattivazione togliamo la sweep ricorrente: lasciare eventi cron orfani nel
-// database è un rilievo classico della review di WordPress.org.
 register_deactivation_hook( __FILE__, array( 'MB_AVIF_WebP_Optimizer', 'on_deactivate' ) );
+
+if ( defined( 'WP_CLI' ) && WP_CLI ) {
+	WP_CLI::add_command( 'firepunch convert', array( MB_AVIF_WebP_Optimizer::get_instance(), 'cli_convert' ) );
+}
 
 /**
  * Global helper function for templates.
