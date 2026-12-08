@@ -9,11 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  # Test e Plugin Check devono passare prima che la release raggiunga gli utenti.
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   deploy:
+    needs: tests
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      # actions/checkout v4, fissato allo SHA: le credenziali SVN passano da questo job.
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
 
     - name: WordPress Plugin Deploy
       # Pinned to the commit SHA of release 2.3.0.

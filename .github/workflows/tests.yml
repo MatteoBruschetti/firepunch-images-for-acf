@@ -1,0 +1,72 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  # Richiamato da deploy.yml: nessuna release parte se questi controlli falliscono.
+  workflow_call:
+
+# Least privilege: i job leggono soltanto il codice.
+permissions:
+  contents: read
+
+jobs:
+  phpunit:
+    name: PHPUnit · PHP ${{ matrix.php }} · WordPress ${{ matrix.wp }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 6.4 è la versione più vecchia supportata dall'integrazione SQLite usata dai
+          # test; il plugin dichiara 6.2. Su 6.4 GD non gestisce ancora AVIF nel core,
+          # quindi i test AVIF vengono saltati e restano coperti dalla riga "latest".
+          - php: '8.1'
+            phpunit: '10'
+            wp: '6.4'
+          - php: '8.4'
+            phpunit: '12'
+            wp: latest
+    steps:
+      - name: Checkout code
+        # actions/checkout v4, fissato allo SHA come le altre action.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        # shivammathur/setup-php v2.
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gd
+          tools: phpunit:${{ matrix.phpunit }}
+          coverage: none
+
+      - name: Show GD capabilities
+        run: php -r 'print_r( gd_info() );'
+
+      - name: Install WordPress on SQLite
+        run: tests/bin/install-wp.sh ${{ matrix.wp }}
+
+      - name: Run PHPUnit
+        run: phpunit
+
+  plugin-check:
+    name: WordPress.org Plugin Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Run Plugin Check
+        # WordPress/plugin-check-action v1.
+        uses: WordPress/plugin-check-action@10857da14b6c2246d15402b3e69f777edcf8c12e
+        with:
+          # Gli stessi file esclusi dal pacchetto da .distignore.
+          exclude-directories: 'tests,.wordpress-org'
+          exclude-files: 'phpunit.xml.dist'

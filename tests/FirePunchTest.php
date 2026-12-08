@@ -1,0 +1,349 @@
+<?php
+/**
+ * Test end-to-end su un WordPress reale (SQLite) con l'editor GD.
+ *
+ * Ogni test crea allegati veri, esegue la conversione e controlla il markup che il
+ * frontend produce: la regola principale è che nessun <source> punti a un file che non
+ * esiste, perché il browser non torna all'<img> e mostra un'immagine rotta.
+ */
+
+use PHPUnit\Framework\TestCase;
+
+class FirePunchTest extends TestCase {
+
+	/**
+	 * @var MB_AVIF_WebP_Optimizer
+	 */
+	private $plugin;
+
+	/**
+	 * @var int[]
+	 */
+	private $attachments = array();
+
+	/**
+	 * @var array[] Filters added by the current test: array( hook, callback ).
+	 */
+	private $filters = array();
+
+	protected function setUp(): void {
+		$this->plugin = MB_AVIF_WebP_Optimizer::get_instance();
+
+		// GD come unico editor: è l'ambiente più comune su hosting condiviso, ed è quello
+		// che permette di confrontare l'output byte per byte con imagewebp()/imageavif().
+		$this->add_test_filter( 'wp_image_editors', static fn() => array( 'WP_Image_Editor_GD' ) );
+
+		if ( ! WP_Image_Editor_GD::supports_mime_type( 'image/webp' ) ) {
+			$this->markTestSkipped( 'GD senza supporto WebP.' );
+		}
+	}
+
+	protected function tearDown(): void {
+		foreach ( $this->attachments as $attachment_id ) {
+			wp_delete_attachment( $attachment_id, true );
+		}
+
+		foreach ( $this->filters as $filter ) {
+			remove_filter( $filter[0], $filter[1], $filter[2] );
+		}
+
+		$this->attachments = array();
+		$this->filters     = array();
+		$_REQUEST          = array();
+	}
+
+	public function test_webp_variant_uses_plugin_quality(): void {
+		$id   = $this->create_converted_image();
+		$file = get_attached_file( $id );
+
+		$this->assertFileExists( $file . '.webp' );
+		$this->assertSame( $this->reference_size( $file, 'webp', 82 ), filesize( $file . '.webp' ), 'WebP non generato a qualità 82.' );
+	}
+
+	public function test_avif_variant_uses_plugin_quality(): void {
+		$this->require_avif();
+
+		$id   = $this->create_converted_image();
+		$file = get_attached_file( $id );
+
+		$this->assertFileExists( $file . '.avif' );
+		$this->assertSame( $this->reference_size( $file, 'avif', 60 ), filesize( $file . '.avif' ), 'AVIF non generato a qualità 60.' );
+	}
+
+	public function test_quality_filter_is_applied(): void {
+		$this->add_test_filter( 'firepunch_variant_quality', static fn( $quality, $mime ) => 'image/webp' === $mime ? 40 : $quality, 10, 2 );
+
+		$id   = $this->create_converted_image();
+		$file = get_attached_file( $id );
+
+		$this->assertSame( $this->reference_size( $file, 'webp', 40 ), filesize( $file . '.webp' ) );
+	}
+
+	public function test_fully_converted_image_gets_every_candidate_in_both_formats(): void {
+		$id   = $this->create_converted_image();
+		$html = wp_get_attachment_image( $id, 'large' );
+
+		$sources = $this->get_sources( $html );
+		$count   = $this->count_img_candidates( $html );
+
+		$this->assertStringStartsWith( '<picture>', $html );
+		$this->assertCount( $count, $sources['webp'] );
+
+		if ( WP_Image_Editor_GD::supports_mime_type( 'image/avif' ) ) {
+			$this->assertCount( $count, $sources['avif'] );
+		}
+
+		$this->assertNoMissingFiles( $sources );
+	}
+
+	public function test_crop_without_srcset_never_points_to_a_missing_variant(): void {
+		// La thumbnail 150x150 ha proporzioni uniche, quindi niente srcset: il src è il
+		// taglio stesso, e la sua variante manca perché esclusa dalla conversione.
+		$this->add_test_filter( 'firepunch_variant_image_sizes', static fn( $sizes ) => array_diff( $sizes, array( 'thumbnail' ) ) );
+
+		$id   = $this->create_converted_image();
+		$html = wp_get_attachment_image( $id, 'thumbnail' );
+
+		$this->assertStringNotContainsString( 'srcset=', $html );
+		$this->assertNoMissingFiles( $this->get_sources( $html ) );
+	}
+
+	public function test_format_is_offered_only_when_every_candidate_has_it(): void {
+		$this->add_test_filter( 'firepunch_variant_image_sizes', static fn( $sizes ) => array_intersect( $sizes, array( 'medium' ) ) );
+
+		$id   = $this->create_converted_image();
+		$html = wp_get_attachment_image( $id, 'large' );
+
+		$this->assertSame( array( 'avif' => array(), 'webp' => array() ), $this->get_sources( $html ) );
+		$this->assertStringNotContainsString( '<picture', $html );
+	}
+
+	public function test_image_edit_requeues_conversion_and_never_serves_old_variants(): void {
+		$id = $this->create_converted_image();
+
+		// Il frontend vede l'immagine prima della modifica e salva le chiavi a shutdown.
+		wp_get_attachment_image( $id, 'full' );
+		$this->plugin->flush_variant_writes();
+
+		wp_clear_scheduled_hook( 'mb_avif_webp_generate_variants', array( $id ) );
+
+		$_REQUEST = array(
+			'history' => '[{"r":90}]',
+			'target'  => 'all',
+			'context' => '',
+			'do'      => 'save',
+		);
+		$result   = wp_save_image( $id );
+		$this->assertTrue( empty( $result->error ), $result->error ?? '' );
+
+		$this->assertNotFalse( wp_next_scheduled( 'mb_avif_webp_generate_variants', array( $id ) ), 'Conversione non riaccodata dopo la modifica.' );
+		$this->assertNoMissingFiles( $this->get_sources( wp_get_attachment_image( $id, 'full' ) ) );
+
+		$this->plugin->process_attachment_variants( $id );
+		wp_cache_delete( $id, 'post_meta' );
+
+		$html    = wp_get_attachment_image( $id, 'full' );
+		$sources = $this->get_sources( $html );
+
+		$this->assertNotEmpty( $sources['webp'] );
+		$this->assertMatchesRegularExpression( '/-e\d{13}/', $sources['webp'][0], 'La variante non appartiene al file modificato.' );
+		$this->assertNoMissingFiles( $sources );
+	}
+
+	public function test_replaced_source_regenerates_its_variants(): void {
+		$id   = $this->create_converted_image();
+		$file = get_attached_file( $id );
+		$old  = md5_file( $file . '.webp' );
+
+		// Stesso nome, contenuto diverso e più recente: come Enable Media Replace.
+		$this->write_photo( $file, 99 );
+		touch( $file, time() + 5 );
+		clearstatcache();
+
+		wp_update_attachment_metadata( $id, wp_generate_attachment_metadata( $id, $file ) );
+		$this->plugin->process_attachment_variants( $id );
+		clearstatcache();
+
+		$this->assertFileExists( $file . '.webp' );
+		$this->assertNotSame( $old, md5_file( $file . '.webp' ) );
+	}
+
+	public function test_urls_with_query_string_are_never_extended(): void {
+		$id = $this->create_converted_image();
+
+		$this->add_test_filter(
+			'wp_calculate_image_srcset',
+			static function ( $sources ) {
+				foreach ( $sources as $width => $source ) {
+					$sources[ $width ]['url'] .= '?ver=1';
+				}
+				return $sources;
+			}
+		);
+
+		$this->assertStringNotContainsString( '<picture', wp_get_attachment_image( $id, 'large' ) );
+	}
+
+	public function test_remote_host_needs_explicit_permission(): void {
+		$id = $this->create_converted_image();
+
+		$to_cdn = static function ( $url ) {
+			return str_replace( '//example.test/', '//cdn.example.test/', $url );
+		};
+
+		$this->add_test_filter(
+			'wp_calculate_image_srcset',
+			static function ( $sources ) use ( $to_cdn ) {
+				foreach ( $sources as $width => $source ) {
+					$sources[ $width ]['url'] = $to_cdn( $source['url'] );
+				}
+				return $sources;
+			}
+		);
+		$this->add_test_filter(
+			'wp_get_attachment_image_src',
+			static function ( $image ) use ( $to_cdn ) {
+				if ( is_array( $image ) ) {
+					$image[0] = $to_cdn( $image[0] );
+				}
+				return $image;
+			}
+		);
+
+		$this->assertStringNotContainsString( '<picture', wp_get_attachment_image( $id, 'large' ), 'Variante servita da un host dove potrebbe non esistere.' );
+
+		$this->add_test_filter( 'firepunch_variant_url_allowed', '__return_true' );
+
+		$this->assertStringContainsString( '//cdn.example.test/', implode( ' ', $this->get_sources( wp_get_attachment_image( $id, 'large' ) )['webp'] ) );
+	}
+
+	public function test_deleting_the_attachment_removes_its_variants(): void {
+		$id    = $this->create_converted_image();
+		$files = glob( dirname( get_attached_file( $id ) ) . '/' . pathinfo( get_attached_file( $id ), PATHINFO_FILENAME ) . '*.{webp,avif}', GLOB_BRACE );
+
+		$this->assertNotEmpty( $files );
+
+		wp_delete_attachment( $id, true );
+		$this->attachments = array();
+		clearstatcache();
+
+		foreach ( $files as $file ) {
+			$this->assertFileDoesNotExist( $file );
+		}
+	}
+
+	/**
+	 * Creates a JPEG attachment the way an upload does, then runs the background job.
+	 */
+	private function create_converted_image(): int {
+		$uploads = wp_upload_dir();
+		$path    = $uploads['path'] . '/firepunch-' . uniqid() . '.jpg';
+
+		$this->write_photo( $path, count( $this->attachments ) + 1 );
+
+		$id = wp_insert_attachment(
+			array(
+				'post_mime_type' => 'image/jpeg',
+				'post_title'     => wp_basename( $path ),
+				'post_status'    => 'inherit',
+			),
+			$path
+		);
+
+		$this->attachments[] = $id;
+
+		wp_update_attachment_metadata( $id, wp_generate_attachment_metadata( $id, $path ) );
+		$this->plugin->process_attachment_variants( $id );
+		wp_cache_delete( $id, 'post_meta' );
+
+		return $id;
+	}
+
+	/**
+	 * Writes a noisy, photo-like JPEG, so that next-gen variants are lighter than the source.
+	 */
+	private function write_photo( string $path, int $seed ): void {
+		mt_srand( $seed );
+
+		$width  = 1200;
+		$height = 900;
+		$image  = imagecreatetruecolor( $width, $height );
+
+		for ( $y = 0; $y < $height; $y += 3 ) {
+			for ( $x = 0; $x < $width; $x += 3 ) {
+				$color = imagecolorallocate(
+					$image,
+					(int) ( $x * 255 / $width + mt_rand( 0, 40 ) ) % 256,
+					(int) ( $y * 255 / $height + mt_rand( 0, 40 ) ) % 256,
+					( $x + $y + mt_rand( 0, 30 ) ) % 256
+				);
+				imagefilledrectangle( $image, $x, $y, $x + 2, $y + 2, $color );
+			}
+		}
+
+		imagejpeg( $image, $path, 90 );
+	}
+
+	/**
+	 * Size of the same source encoded directly by GD at a known quality.
+	 */
+	private function reference_size( string $source, string $format, int $quality ): int {
+		$image = imagecreatefromjpeg( $source );
+		$path  = $source . '.reference.' . $format;
+
+		'avif' === $format ? imageavif( $image, $path, $quality ) : imagewebp( $image, $path, $quality );
+
+		$size = filesize( $path );
+		unlink( $path );
+
+		return $size;
+	}
+
+	/**
+	 * @return array{avif: string[], webp: string[]} Candidate URLs (without descriptors) per format.
+	 */
+	private function get_sources( string $html ): array {
+		$sources   = array(
+			'avif' => array(),
+			'webp' => array(),
+		);
+		$processor = new WP_HTML_Tag_Processor( $html );
+
+		while ( $processor->next_tag( 'source' ) ) {
+			$format = str_replace( 'image/', '', (string) $processor->get_attribute( 'type' ) );
+
+			foreach ( explode( ',', (string) $processor->get_attribute( 'srcset' ) ) as $candidate ) {
+				$sources[ $format ][] = strtok( trim( $candidate ), ' ' );
+			}
+		}
+
+		return $sources;
+	}
+
+	private function count_img_candidates( string $html ): int {
+		$processor = new WP_HTML_Tag_Processor( $html );
+		$processor->next_tag( 'img' );
+		$srcset = $processor->get_attribute( 'srcset' );
+
+		return is_string( $srcset ) ? count( explode( ',', $srcset ) ) : 1;
+	}
+
+	private function assertNoMissingFiles( array $sources ): void {
+		$uploads = wp_upload_dir();
+
+		foreach ( array_merge( $sources['avif'], $sources['webp'] ) as $url ) {
+			$this->assertFileExists( str_replace( $uploads['baseurl'], $uploads['basedir'], $url ), 'Il <source> punta a un file inesistente: immagine rotta.' );
+		}
+	}
+
+	private function require_avif(): void {
+		if ( ! WP_Image_Editor_GD::supports_mime_type( 'image/avif' ) ) {
+			$this->markTestSkipped( 'GD senza supporto AVIF.' );
+		}
+	}
+
+	private function add_test_filter( string $hook, callable $callback, int $priority = 10, int $args = 1 ): void {
+		add_filter( $hook, $callback, $priority, $args );
+		$this->filters[] = array( $hook, $callback, $priority );
+	}
+}

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FirePunch | Instant AVIF & WebP images for Advanced Custom Fields developers
  * Description: Automatic and asynchronous AVIF & WebP image optimization for ACF custom themes.
- * Version:     2.2.5
+ * Version:     2.2.6
  * Author:      Matteo Bruschetti
  * Author URI:  https://matteobruschetti.it
  * License:     GPLv2 or later
@@ -19,8 +19,8 @@
  *
  * 2. THEME DEVELOPMENT (ACF / Custom Theme):
  * - The theme must retrieve images using the Attachment ID.
- * - If used with ACF (Advanced Custom Fields), the image field return format must be set to "Image ID".
- * - Template images must be rendered using either the global plugin function `wp_avif_img($id)` or the native `wp_get_attachment_image($id)`.
+ * - If used with ACF (Advanced Custom Fields), use the "Image ID" return format, or "Image Array" and read its 'ID' key.
+ * - Template images must be rendered using either the global plugin function `firepunch_img($id)` or the native `wp_get_attachment_image($id)`.
  */
 
 // Prevent direct access.
@@ -115,6 +115,9 @@ class MB_AVIF_WebP_Optimizer {
 		// Metadata hook for dynamic "ghost file" inclusion
 		add_filter( 'wp_get_attachment_metadata', array( $this, 'filter_attachment_metadata' ), 10, 2 );
 
+		// Image edits (crop, rotate, restore) replace files without regenerating metadata
+		add_filter( 'wp_update_attachment_metadata', array( $this, 'handle_metadata_update' ), 10, 2 );
+
 		// Cleanup hook when attachment is deleted
 		add_action( 'delete_attachment', array( $this, 'cleanup_variants_on_delete' ) );
 
@@ -161,11 +164,12 @@ class MB_AVIF_WebP_Optimizer {
 			return $metadata;
 		}
 
-		// Gli allegati non-immagine (zip, audio, video, documenti) non producono varianti:
-		// senza questo controllo ogni upload di quel tipo accodava un job che scartava il
-		// file solo a fine pipeline, gonfiando la coda e la catena di offset di WP-Cron.
-		// La condizione sulle sizes preserva le anteprime che WordPress genera per i PDF.
-		if ( empty( $metadata['sizes'] ) && ! wp_attachment_is_image( $attachment_id ) ) {
+		// Gli allegati non-immagine non producono varianti: senza questo controllo ogni
+		// upload di quel tipo accodava un job che scartava il file solo a fine pipeline,
+		// gonfiando la coda e la catena di offset di WP-Cron. Le anteprime dei PDF non
+		// arrivano qui: i loro metadati non hanno la chiave 'file' e il return sopra le
+		// esclude già.
+		if ( ! wp_attachment_is_image( $attachment_id ) ) {
 			return $metadata;
 		}
 
@@ -176,6 +180,101 @@ class MB_AVIF_WebP_Optimizer {
 		$this->cleanup_orphaned_variants( $attachment_id, $metadata );
 
 		$this->enqueue_variant_job( $attachment_id );
+
+		return $metadata;
+	}
+
+	/**
+	 * Re-queues the conversion when a metadata save replaces the source files.
+	 *
+	 * L'editor immagini di WordPress (ritaglio, rotazione, scala, ripristino
+	 * dell'originale) scrive file nuovi e salva i metadati con
+	 * wp_update_attachment_metadata(), senza passare da wp_generate_attachment_metadata:
+	 * generate_variants_on_upload() non scatta, le nuove immagini non ricevevano mai
+	 * varianti e le chiavi del file precedente restavano nei metadati.
+	 *
+	 * @param array $data          Attachment metadata about to be saved.
+	 * @param int   $attachment_id Attachment ID.
+	 * @return array
+	 */
+	public function handle_metadata_update( $data, $attachment_id ) {
+		if ( ! is_array( $data ) || empty( $data['file'] ) ) {
+			return $data;
+		}
+
+		$stored = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
+
+		// Primo salvataggio dell'upload: se ne occupa generate_variants_on_upload().
+		if ( ! is_array( $stored ) || empty( $stored['file'] ) ) {
+			return $data;
+		}
+
+		if ( ! $this->source_files_changed( $stored, $data ) ) {
+			return $data;
+		}
+
+		$this->cleanup_orphaned_variants( $attachment_id, $data );
+		$this->enqueue_variant_job( $attachment_id );
+
+		return $this->strip_stale_variant_keys( $data );
+	}
+
+	/**
+	 * Whether a metadata save points the original or an existing size to a different file.
+	 *
+	 * Un taglio che compare o sparisce non conta: durante l'upload e la rigenerazione il
+	 * core salva i metadati un taglio alla volta, e quei flussi passano già da
+	 * generate_variants_on_upload().
+	 *
+	 * @param array $stored Metadata currently in the database.
+	 * @param array $data   Metadata about to be saved.
+	 * @return bool
+	 */
+	private function source_files_changed( $stored, $data ) {
+		if ( $stored['file'] !== $data['file'] ) {
+			return true;
+		}
+
+		if ( empty( $stored['sizes'] ) || empty( $data['sizes'] ) || ! is_array( $data['sizes'] ) ) {
+			return false;
+		}
+
+		foreach ( $data['sizes'] as $size_key => $size ) {
+			if ( isset( $size['file'], $stored['sizes'][ $size_key ]['file'] ) && $stored['sizes'][ $size_key ]['file'] !== $size['file'] ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Removes variant keys that name a file other than the one they sit next to.
+	 *
+	 * Senza le chiavi has_complete_variant_keys() torna falsa e il frontend riscansiona
+	 * il disco finché il job appena accodato non scrive i valori reali.
+	 *
+	 * @param array $metadata Attachment metadata.
+	 * @return array
+	 */
+	private function strip_stale_variant_keys( $metadata ) {
+		foreach ( array( 'webp', 'avif' ) as $format ) {
+			$key = $format . '_file';
+
+			if ( isset( $metadata[ $key ] ) && $metadata[ $key ] !== $metadata['file'] . '.' . $format ) {
+				unset( $metadata[ $key ] );
+			}
+
+			if ( empty( $metadata['sizes'] ) || ! is_array( $metadata['sizes'] ) ) {
+				continue;
+			}
+
+			foreach ( $metadata['sizes'] as $size_key => $size ) {
+				if ( isset( $size[ $key ] ) && ( empty( $size['file'] ) || $size[ $key ] !== $size['file'] . '.' . $format ) ) {
+					unset( $metadata['sizes'][ $size_key ][ $key ] );
+				}
+			}
+		}
 
 		return $metadata;
 	}
@@ -379,12 +478,7 @@ class MB_AVIF_WebP_Optimizer {
 			$base_dir = rtrim( $base_dir, '/\\' ) . '/';
 
 			// 1. Process original file
-			$original_file = $uploads['basedir'] . '/' . $metadata['file'];
-			$this->generate_variants_for_file( $original_file );
-
-			// Aggiorna le chiavi del file originale nei metadati
-			$metadata['webp_file'] = ( file_exists( $original_file . '.webp' ) && filesize( $original_file . '.webp' ) > 0 ) ? $metadata['file'] . '.webp' : '';
-			$metadata['avif_file'] = ( file_exists( $original_file . '.avif' ) && filesize( $original_file . '.avif' ) > 0 ) ? $metadata['file'] . '.avif' : '';
+			$this->generate_variants_for_file( $uploads['basedir'] . '/' . $metadata['file'] );
 
 			// 2. Process all generated sizes (thumbnails, custom sizes, etc.)
 			if ( ! empty( $metadata['sizes'] ) ) {
@@ -410,27 +504,35 @@ class MB_AVIF_WebP_Optimizer {
 					$metadata
 				);
 
+				// Per i tagli esclusi dal filtro non generiamo nulla, ma with_variant_keys()
+				// registra comunque le varianti già presenti su disco: le chiavi devono
+				// restare complete, altrimenti has_complete_variant_keys() resterebbe falsa
+				// e il frontend riscansionerebbe a ogni richiesta.
 				foreach ( $metadata['sizes'] as $size_key => $size ) {
-					if ( ! empty( $size['file'] ) ) {
-						$size_file = $base_dir . $size['file'];
-
-						// Per i tagli esclusi dal filtro non generiamo nulla, ma registriamo
-						// comunque le varianti eventualmente già presenti su disco: le chiavi
-						// devono restare complete, altrimenti has_complete_variant_keys()
-						// resterebbe falsa e il frontend riscansionerebbe a ogni richiesta.
-						if ( in_array( $size_key, $target_sizes, true ) ) {
-							$this->generate_variants_for_file( $size_file );
-						}
-
-						// Aggiorna le chiavi della size nei metadati
-						$metadata['sizes'][ $size_key ]['webp_file'] = ( file_exists( $size_file . '.webp' ) && filesize( $size_file . '.webp' ) > 0 ) ? $size['file'] . '.webp' : '';
-						$metadata['sizes'][ $size_key ]['avif_file'] = ( file_exists( $size_file . '.avif' ) && filesize( $size_file . '.avif' ) > 0 ) ? $size['file'] . '.avif' : '';
+					if ( ! empty( $size['file'] ) && in_array( $size_key, $target_sizes, true ) ) {
+						$this->generate_variants_for_file( $base_dir . $size['file'] );
 					}
 				}
 			}
 
-			// Salviamo i metadati aggiornati direttamente nel database
-			wp_update_attachment_metadata( $attachment_id, $metadata );
+			// Le conversioni possono durare minuti: rileggiamo i metadati grezzi invece di
+			// riscrivere lo snapshot preso all'inizio, che cancellerebbe le modifiche fatte
+			// nel frattempo da altri (editor immagini, plugin di offload, rigenerazioni).
+			wp_cache_delete( $attachment_id, 'post_meta' );
+			$stored = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
+
+			if ( ! is_array( $stored ) || empty( $stored['file'] ) || $stored['file'] !== $metadata['file'] ) {
+				// L'immagine è stata sostituita durante la conversione: handle_metadata_update()
+				// ha già accodato un job per i file nuovi, questo non ha più nulla da salvare.
+				$this->clear_pending_marker( $attachment_id );
+				return;
+			}
+
+			$updated = $this->with_variant_keys( $stored, $uploads['basedir'] );
+
+			if ( $updated !== $stored ) {
+				wp_update_attachment_metadata( $attachment_id, $updated );
+			}
 
 			// Il ciclo è arrivato in fondo: nessun recupero necessario per questo allegato.
 			$this->clear_pending_marker( $attachment_id );
@@ -474,12 +576,21 @@ class MB_AVIF_WebP_Optimizer {
 		// Early Exit: Se le varianti esistono già, non inizializziamo alcun editor per risparmiare CPU/RAM
 		$webp_path = $filepath . '.webp';
 		$avif_path = $filepath . '.avif';
-		
-		$needs_webp = ( 'image/webp' !== $mime_type && ( ! file_exists( $webp_path ) || filesize( $webp_path ) === 0 ) );
-		$needs_avif = ( 'image/avif' !== $mime_type && ( ! file_exists( $avif_path ) || filesize( $avif_path ) === 0 ) );
+
+		$needs_webp = ( 'image/webp' !== $mime_type && ! $this->has_fresh_variant( $filepath, $webp_path ) );
+		$needs_avif = ( 'image/avif' !== $mime_type && ! $this->has_fresh_variant( $filepath, $avif_path ) );
 
 		if ( ! $needs_webp && ! $needs_avif ) {
 			return;
+		}
+
+		// Una variante più vecchia della sorgente appartiene a un'altra immagine (file
+		// sostituito con lo stesso nome, es. Enable Media Replace): la togliamo subito, così
+		// se la nuova conversione fallisce non resta online la foto precedente.
+		foreach ( array( $needs_webp ? $webp_path : '', $needs_avif ? $avif_path : '' ) as $stale_path ) {
+			if ( $stale_path && file_exists( $stale_path ) ) {
+				wp_delete_file( $stale_path );
+			}
 		}
 
 		// Alziamo il limite di memoria PRIMA di caricare l'immagine, non solo nel ramo GD:
@@ -499,18 +610,12 @@ class MB_AVIF_WebP_Optimizer {
 
 		// WebP generation con Editor Primario (es. Imagick)
 		if ( $needs_webp && $supports_webp ) {
-			$editor->set_quality( $this->get_variant_quality( 'image/webp', $filepath ) );
-			$saved = $editor->save( $webp_path, 'image/webp' );
-
-			$this->handle_saved_variant( $saved, $webp_path, $filepath, 'WebP' );
+			$this->save_variant( $editor, $filepath, $webp_path, 'image/webp', 'WebP' );
 		}
 
 		// AVIF generation con Editor Primario (se lo supporta nativamente)
 		if ( $needs_avif && $supports_avif ) {
-			$editor->set_quality( $this->get_variant_quality( 'image/avif', $filepath ) );
-			$saved = $editor->save( $avif_path, 'image/avif' );
-
-			$this->handle_saved_variant( $saved, $avif_path, $filepath, 'AVIF' );
+			$this->save_variant( $editor, $filepath, $avif_path, 'image/avif', 'AVIF' );
 		}
 
 		// MOTORE IBRIDO: Se l'editor primario (es. Imagick) NON supporta AVIF, passiamo la palla a GD
@@ -527,17 +632,104 @@ class MB_AVIF_WebP_Optimizer {
 				$gd_editor = new WP_Image_Editor_GD( $filepath );
 
 				if ( ! is_wp_error( $gd_editor->load() ) ) {
-					$gd_editor->set_quality( $this->get_variant_quality( 'image/avif', $filepath ) );
-
 					// GD salverà l'AVIF per JPG e PNG normali.
 					// Se è una PNG indicizzata e GD fallisce, restituirà un WP_Error senza
 					// mandare in crash il sito, e il WebP (già salvato da Imagick) funzionerà.
-					$saved = $gd_editor->save( $avif_path, 'image/avif' );
-
-					$this->handle_saved_variant( $saved, $avif_path, $filepath, 'AVIF (GD)' );
+					$this->save_variant( $gd_editor, $filepath, $avif_path, 'image/avif', 'AVIF (GD)' );
 				}
 			}
 		}
+	}
+
+	/**
+	 * Saves one variant with the plugin's own compression quality.
+	 *
+	 * Chiamare $editor->set_quality() prima di save() non basta: quando il formato di
+	 * uscita è diverso da quello sorgente, WP_Image_Editor::get_output_format() richiama
+	 * set_quality() senza argomenti, che riporta la qualità al default del core (82 per
+	 * AVIF, 86 per WebP) passando per wp_editor_set_quality. Quel filtro è quindi l'unico
+	 * punto che il core rispetta: lo agganciamo per la sola durata del salvataggio, alla
+	 * priorità più alta e solo per il mime di destinazione, così i filtri di altri plugin
+	 * sulla qualità JPEG del sito restano intatti.
+	 *
+	 * @param WP_Image_Editor $editor       Loaded image editor.
+	 * @param string          $source_path  Absolute path to the source image.
+	 * @param string          $variant_path Absolute path of the variant to write.
+	 * @param string          $mime_type    Target mime type.
+	 * @param string          $label        Format label, used in the debug log.
+	 * @return void
+	 */
+	private function save_variant( $editor, $source_path, $variant_path, $mime_type, $label ) {
+		$quality = $this->get_variant_quality( $mime_type, $source_path );
+
+		$force_quality = static function ( $value, $requested_mime ) use ( $mime_type, $quality ) {
+			return $requested_mime === $mime_type ? $quality : $value;
+		};
+
+		add_filter( 'wp_editor_set_quality', $force_quality, PHP_INT_MAX, 2 );
+
+		try {
+			$saved = $editor->save( $variant_path, $mime_type );
+		} finally {
+			remove_filter( 'wp_editor_set_quality', $force_quality, PHP_INT_MAX );
+		}
+
+		$this->handle_saved_variant( $saved, $variant_path, $source_path, $label );
+	}
+
+	/**
+	 * Whether a usable variant exists and was generated from the current source file.
+	 *
+	 * Il solo controllo di esistenza non basta: se il file sorgente viene sostituito
+	 * mantenendo lo stesso nome, la variante su disco mostra ancora l'immagine precedente.
+	 *
+	 * @param string $source_path  Absolute path to the source image.
+	 * @param string $variant_path Absolute path to the variant.
+	 * @return bool
+	 */
+	private function has_fresh_variant( $source_path, $variant_path ) {
+		if ( ! file_exists( $variant_path ) || ! filesize( $variant_path ) ) {
+			return false;
+		}
+
+		$source_mtime = file_exists( $source_path ) ? filemtime( $source_path ) : false;
+
+		return false === $source_mtime || filemtime( $variant_path ) >= $source_mtime;
+	}
+
+	/**
+	 * Returns the metadata with variant keys set from the files on disk.
+	 *
+	 * Ogni chiave nomina la variante del file accanto a cui si trova, o è vuota se la
+	 * variante manca o è più vecchia della sorgente.
+	 *
+	 * @param array  $metadata Attachment metadata.
+	 * @param string $basedir  Uploads base directory.
+	 * @return array
+	 */
+	private function with_variant_keys( $metadata, $basedir ) {
+		$original = $basedir . '/' . $metadata['file'];
+		$base_dir = trailingslashit( dirname( $original ) );
+
+		foreach ( array( 'webp', 'avif' ) as $format ) {
+			$metadata[ $format . '_file' ] = $this->has_fresh_variant( $original, $original . '.' . $format ) ? $metadata['file'] . '.' . $format : '';
+
+			if ( empty( $metadata['sizes'] ) || ! is_array( $metadata['sizes'] ) ) {
+				continue;
+			}
+
+			foreach ( $metadata['sizes'] as $size_key => $size ) {
+				if ( empty( $size['file'] ) ) {
+					continue;
+				}
+
+				$size_path = $base_dir . $size['file'];
+
+				$metadata['sizes'][ $size_key ][ $format . '_file' ] = $this->has_fresh_variant( $size_path, $size_path . '.' . $format ) ? $size['file'] . '.' . $format : '';
+			}
+		}
+
+		return $metadata;
 	}
 
 	/**
@@ -690,33 +882,9 @@ class MB_AVIF_WebP_Optimizer {
 			return $metadata;
 		}
 
-		$base_dir = $uploads['basedir'] . '/' . dirname( $metadata['file'] );
-		$base_dir = rtrim( $base_dir, '/\\' ) . '/';
-
-		$variants = array(
-			'webp_file' => '',
-			'avif_file' => '',
-			'sizes'     => array(),
-		);
-
-		// Controlli per il file originale
-		$original_file         = $uploads['basedir'] . '/' . $metadata['file'];
-		$variants['webp_file'] = ( file_exists( $original_file . '.webp' ) && filesize( $original_file . '.webp' ) > 0 ) ? $metadata['file'] . '.webp' : '';
-		$variants['avif_file'] = ( file_exists( $original_file . '.avif' ) && filesize( $original_file . '.avif' ) > 0 ) ? $metadata['file'] . '.avif' : '';
-
-		// Controlli per i tagli intermedi (sizes)
-		if ( ! empty( $metadata['sizes'] ) ) {
-			foreach ( $metadata['sizes'] as $size_key => $size_data ) {
-				if ( ! empty( $size_data['file'] ) ) {
-					$size_filepath = $base_dir . $size_data['file'];
-
-					$variants['sizes'][ $size_key ] = array(
-						'webp_file' => ( file_exists( $size_filepath . '.webp' ) && filesize( $size_filepath . '.webp' ) > 0 ) ? $size_data['file'] . '.webp' : '',
-						'avif_file' => ( file_exists( $size_filepath . '.avif' ) && filesize( $size_filepath . '.avif' ) > 0 ) ? $size_data['file'] . '.avif' : '',
-					);
-				}
-			}
-		}
+		// Metadati con le chiavi lette dal disco: merge_variant_keys() ne prende solo quelle
+		// mancanti, quindi i valori già presenti restano intatti.
+		$variants = $this->with_variant_keys( $metadata, $uploads['basedir'] );
 
 		// Tetto al memo. In un processo lungo (wp media regenerate da WP-CLI, un batch di
 		// Action Scheduler) le voci si accumulerebbero senza limite, e ognuna contiene un
@@ -828,28 +996,39 @@ class MB_AVIF_WebP_Optimizer {
 	/**
 	 * Merges scanned variant keys into a metadata array without overwriting existing keys.
 	 *
+	 * Le chiavi vengono copiate solo se nominano lo stesso file: se tra la scansione e il
+	 * salvataggio l'immagine è stata modificata, le chiavi scansionate appartengono ai
+	 * file precedenti e non vanno attaccate a quelli nuovi.
+	 *
 	 * @param array $metadata Attachment metadata to enrich.
-	 * @param array $variants Scanned variant keys as collected by filter_attachment_metadata().
+	 * @param array $variants Metadata carrying the scanned keys, as built by with_variant_keys().
 	 * @return array
 	 */
 	private function merge_variant_keys( $metadata, $variants ) {
-		if ( ! isset( $metadata['webp_file'] ) ) {
-			$metadata['webp_file'] = $variants['webp_file'];
-		}
-		if ( ! isset( $metadata['avif_file'] ) ) {
-			$metadata['avif_file'] = $variants['avif_file'];
+		$keys = array( 'webp_file', 'avif_file' );
+
+		if ( isset( $metadata['file'], $variants['file'] ) && $metadata['file'] === $variants['file'] ) {
+			foreach ( $keys as $key ) {
+				if ( ! isset( $metadata[ $key ] ) && isset( $variants[ $key ] ) ) {
+					$metadata[ $key ] = $variants[ $key ];
+				}
+			}
 		}
 
-		if ( ! empty( $metadata['sizes'] ) && ! empty( $variants['sizes'] ) ) {
-			foreach ( $variants['sizes'] as $size_key => $size_variants ) {
-				if ( ! isset( $metadata['sizes'][ $size_key ] ) || ! is_array( $metadata['sizes'][ $size_key ] ) ) {
-					continue;
-				}
-				if ( ! isset( $metadata['sizes'][ $size_key ]['webp_file'] ) ) {
-					$metadata['sizes'][ $size_key ]['webp_file'] = $size_variants['webp_file'];
-				}
-				if ( ! isset( $metadata['sizes'][ $size_key ]['avif_file'] ) ) {
-					$metadata['sizes'][ $size_key ]['avif_file'] = $size_variants['avif_file'];
+		if ( empty( $metadata['sizes'] ) || empty( $variants['sizes'] ) ) {
+			return $metadata;
+		}
+
+		foreach ( $variants['sizes'] as $size_key => $size_variants ) {
+			if ( ! isset( $metadata['sizes'][ $size_key ]['file'], $size_variants['file'] )
+				|| $metadata['sizes'][ $size_key ]['file'] !== $size_variants['file']
+			) {
+				continue;
+			}
+
+			foreach ( $keys as $key ) {
+				if ( ! isset( $metadata['sizes'][ $size_key ][ $key ] ) && isset( $size_variants[ $key ] ) ) {
+					$metadata['sizes'][ $size_key ][ $key ] = $size_variants[ $key ];
 				}
 			}
 		}
@@ -898,7 +1077,9 @@ class MB_AVIF_WebP_Optimizer {
 		// stringa, mentre i feed RSS e i client di posta ignorano <picture> del tutto.
 		// is_feed() è protetta da did_action( 'wp' ): interrogare i conditional tag prima
 		// che la query sia stata eseguita emette un avviso _doing_it_wrong().
-		if ( is_admin() || wp_is_json_request() || ( did_action( 'wp' ) && is_feed() ) ) {
+		// Le richieste admin-ajax.php restano incluse: "carica altri", filtri e infinite
+		// scroll del tema passano da lì e renderizzano markup del frontend.
+		if ( ( is_admin() && ! wp_doing_ajax() ) || wp_is_json_request() || ( did_action( 'wp' ) && is_feed() ) ) {
 			return $html;
 		}
 
@@ -907,6 +1088,11 @@ class MB_AVIF_WebP_Optimizer {
 
 	/**
 	 * Helper function to transform <img> string to <picture> string with <source> elements.
+	 *
+	 * Un <source> che punta a un file inesistente rompe l'immagine: il browser sceglie il
+	 * <source> in base al type e, se quel file va in 404, non torna all'<img>. Per questo
+	 * ogni URL emesso deve corrispondere a una variante registrata per QUEL file, e un
+	 * formato viene offerto solo se copre tutti i candidati dell'<img>.
 	 *
 	 * @param string $html          Original HTML.
 	 * @param int    $attachment_id Optional attachment ID.
@@ -919,10 +1105,8 @@ class MB_AVIF_WebP_Optimizer {
 		}
 
 		// WP_HTML_Tag_Processor fa parte del core da WP 6.2, la versione minima dichiarata
-		// dal plugin. Il vecchio fallback a regex era quindi codice morto: ~35 righe di
-		// parsing HTML fatto a mano, con il costo di manutenzione e il rischio che
-		// comporta, per un ramo che non poteva mai essere eseguito. Se la classe manca
-		// restituiamo l'HTML originale: niente <picture>, ma nessun errore fatale.
+		// dal plugin. Se la classe manca restituiamo l'HTML originale: niente <picture>,
+		// ma nessun errore fatale.
 		if ( ! class_exists( 'WP_HTML_Tag_Processor' ) ) {
 			return $html;
 		}
@@ -933,10 +1117,10 @@ class MB_AVIF_WebP_Optimizer {
 		}
 
 		$src    = $processor->get_attribute( 'src' );
-		$srcset = $processor->get_attribute( 'srcset' ) ?: '';
-		$sizes  = $processor->get_attribute( 'sizes' ) ?: '';
+		$srcset = $processor->get_attribute( 'srcset' );
+		$sizes  = $processor->get_attribute( 'sizes' );
 
-		if ( empty( $src ) ) {
+		if ( ! is_string( $src ) || '' === $src ) {
 			return $html;
 		}
 
@@ -954,93 +1138,187 @@ class MB_AVIF_WebP_Optimizer {
 			return $html;
 		}
 
-		$has_avif = ! empty( $metadata['avif_file'] );
-		$has_webp = ! empty( $metadata['webp_file'] );
-
-		// If neither variant exists, return original HTML
-		if ( ! $has_avif && ! $has_webp ) {
+		$dir_url = $this->get_attachment_dir_url( $metadata['file'] );
+		if ( '' === $dir_url ) {
 			return $html;
 		}
 
-		$avif_srcset_candidates = array();
-		$webp_srcset_candidates = array();
+		$index = $this->get_variant_index( $metadata );
 
-		if ( ! empty( $srcset ) ) {
-			$candidates = $this->parse_srcset( $srcset );
+		// Senza srcset l'unico candidato è il src, che può essere un taglio e non
+		// l'originale: va verificato con lo stesso indice, non con le chiavi dell'originale.
+		$candidates = ( is_string( $srcset ) && '' !== $srcset )
+			? $this->parse_srcset( $srcset )
+			: array(
+				array(
+					'url'        => $src,
+					'descriptor' => '',
+				),
+			);
 
-			// Indice basename => disponibilità varianti, costruito una sola volta. Prima si
-			// riscorreva l'intero array delle sizes per ogni candidato dello srcset: con ~8
-			// candidati e ~15 tagli registrati significava ~120 confronti per immagine.
-			// La prima occorrenza vince, come faceva il break del ciclo interno.
-			$variants_by_basename = array();
-			if ( ! empty( $metadata['sizes'] ) ) {
-				foreach ( $metadata['sizes'] as $size_data ) {
-					if ( ! empty( $size_data['file'] ) && ! isset( $variants_by_basename[ $size_data['file'] ] ) ) {
-						$variants_by_basename[ $size_data['file'] ] = array(
-							'avif' => ! empty( $size_data['avif_file'] ),
-							'webp' => ! empty( $size_data['webp_file'] ),
-						);
-					}
-				}
-			}
+		if ( empty( $candidates ) ) {
+			return $html;
+		}
 
-			$original_basename = wp_basename( $metadata['file'] );
+		// Tutto o niente per formato: un <source> con solo alcune larghezze costringe il
+		// browser a scegliere tra quelle, scaricando un taglio piccolo e sgranato su
+		// desktop o uno enorme su mobile. null = formato escluso per questa immagine.
+		$sources = array(
+			'avif' => array(),
+			'webp' => array(),
+		);
 
-			foreach ( $candidates as $candidate ) {
-				$candidate_basename = rawurldecode( wp_basename( $candidate['url'] ) );
+		foreach ( $candidates as $candidate ) {
+			$basename = $this->get_local_basename( $candidate['url'], $dir_url, $attachment_id );
 
-				$candidate_has_avif = false;
-				$candidate_has_webp = false;
-
-				// Check if this candidate is the original image or one of the sizes
-				if ( $original_basename === $candidate_basename ) {
-					$candidate_has_avif = $has_avif;
-					$candidate_has_webp = $has_webp;
-				} elseif ( isset( $variants_by_basename[ $candidate_basename ] ) ) {
-					$candidate_has_avif = $variants_by_basename[ $candidate_basename ]['avif'];
-					$candidate_has_webp = $variants_by_basename[ $candidate_basename ]['webp'];
+			foreach ( $sources as $format => $urls ) {
+				if ( null === $urls ) {
+					continue;
 				}
 
-				$descriptor = ! empty( $candidate['descriptor'] ) ? ' ' . $candidate['descriptor'] : '';
-				if ( $has_avif && $candidate_has_avif ) {
-					$avif_srcset_candidates[] = $candidate['url'] . '.avif' . $descriptor;
+				if ( null === $basename || empty( $index[ $basename ][ $format ] ) ) {
+					$sources[ $format ] = null;
+					continue;
 				}
-				if ( $has_webp && $candidate_has_webp ) {
-					$webp_srcset_candidates[] = $candidate['url'] . '.webp' . $descriptor;
-				}
-			}
-		} else {
-			// No srcset on original img, fall back to single file URLs
-			if ( $has_avif ) {
-				$avif_srcset_candidates[] = $src . '.avif';
-			}
-			if ( $has_webp ) {
-				$webp_srcset_candidates[] = $src . '.webp';
+
+				$descriptor = '' !== $candidate['descriptor'] ? ' ' . $candidate['descriptor'] : '';
+
+				$sources[ $format ][] = $candidate['url'] . '.' . $format . $descriptor;
 			}
 		}
 
-		$avif_srcset_str = implode( ', ', $avif_srcset_candidates );
-		$webp_srcset_str = implode( ', ', $webp_srcset_candidates );
+		$sizes_attr  = ( is_string( $sizes ) && '' !== $sizes ) ? ' sizes="' . esc_attr( $sizes ) . '"' : '';
+		$source_tags = '';
 
-		$picture_html = "<picture>\n";
-
-		// AVIF source element
-		if ( $has_avif && ! empty( $avif_srcset_str ) ) {
-			$sizes_attr = ! empty( $sizes ) ? ' sizes="' . esc_attr( $sizes ) . '"' : '';
-			$picture_html .= '  <source srcset="' . esc_attr( $avif_srcset_str ) . '"' . $sizes_attr . ' type="image/avif">' . "\n";
+		foreach ( $sources as $format => $urls ) {
+			if ( ! empty( $urls ) ) {
+				$source_tags .= '<source srcset="' . esc_attr( implode( ', ', $urls ) ) . '"' . $sizes_attr . ' type="image/' . $format . '">';
+			}
 		}
 
-		// WebP source element
-		if ( $has_webp && ! empty( $webp_srcset_str ) ) {
-			$sizes_attr = ! empty( $sizes ) ? ' sizes="' . esc_attr( $sizes ) . '"' : '';
-			$picture_html .= '  <source srcset="' . esc_attr( $webp_srcset_str ) . '"' . $sizes_attr . ' type="image/webp">' . "\n";
+		if ( '' === $source_tags ) {
+			return $html;
 		}
 
-		// Fallback original img
-		$picture_html .= '  ' . $html . "\n";
-		$picture_html .= '</picture>';
+		// Markup compatto: spazi e a capo dentro un elemento inline possono creare
+		// spaziature visibili nei layout in linea.
+		return '<picture>' . $source_tags . $html . '</picture>';
+	}
 
-		return $picture_html;
+	/**
+	 * Indexes the attachment files by basename with the variants registered for each.
+	 *
+	 * Una chiave conta solo se nomina la variante del file accanto a cui si trova: dopo
+	 * una modifica dall'editor immagini il file cambia nome, e le chiavi rimaste del file
+	 * precedente vengono ignorate invece di generare URL in 404.
+	 *
+	 * @param array $metadata Attachment metadata.
+	 * @return array Basename => array( 'avif' => bool, 'webp' => bool ). First occurrence wins.
+	 */
+	private function get_variant_index( $metadata ) {
+		$entries = array( array( $metadata['file'], $metadata ) );
+
+		if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
+			foreach ( $metadata['sizes'] as $size_data ) {
+				if ( is_array( $size_data ) && ! empty( $size_data['file'] ) ) {
+					$entries[] = array( $size_data['file'], $size_data );
+				}
+			}
+		}
+
+		$index = array();
+
+		foreach ( $entries as $entry ) {
+			list( $file, $data ) = $entry;
+
+			$basename = wp_basename( $file );
+			if ( isset( $index[ $basename ] ) ) {
+				continue;
+			}
+
+			$index[ $basename ] = array(
+				'avif' => isset( $data['avif_file'] ) && $data['avif_file'] === $file . '.avif',
+				'webp' => isset( $data['webp_file'] ) && $data['webp_file'] === $file . '.webp',
+			);
+		}
+
+		return $index;
+	}
+
+	/**
+	 * Scheme-less URL of the uploads directory holding the attachment files.
+	 *
+	 * @param string $file Attachment file path relative to the uploads directory.
+	 * @return string Empty string when the uploads directory is not available.
+	 */
+	private function get_attachment_dir_url( $file ) {
+		$uploads = wp_get_upload_dir();
+
+		if ( ! empty( $uploads['error'] ) || empty( $uploads['baseurl'] ) ) {
+			return '';
+		}
+
+		$dir = dirname( $file );
+		$url = trailingslashit( $uploads['baseurl'] ) . ( ( '.' === $dir || '' === $dir ) ? '' : trailingslashit( $dir ) );
+
+		return $this->strip_url_scheme( $url );
+	}
+
+	/**
+	 * Basename of a candidate URL that is safe to extend with a variant extension.
+	 *
+	 * Solo gli URL della cartella uploads locale: un plugin di offload (S3) o una CDN
+	 * servono i file da un host dove le varianti non sono mai state caricate. Gli URL con
+	 * query string non si possono estendere ("img.jpg?w=300.avif"), quindi sono esclusi
+	 * anche se il filtro li autorizza.
+	 *
+	 * @param string $url           Candidate URL from src or srcset.
+	 * @param string $dir_url       Scheme-less URL of the attachment directory.
+	 * @param int    $attachment_id Attachment ID.
+	 * @return string|null Decoded basename, or null when no variant URL can be built.
+	 */
+	private function get_local_basename( $url, $dir_url, $attachment_id ) {
+		if ( false !== strpbrk( $url, '?#' ) ) {
+			return null;
+		}
+
+		$url_no_scheme = $this->strip_url_scheme( $url );
+
+		// URL relativi alla root ("/wp-content/uploads/..."): confrontiamo solo il path.
+		$prefix = $dir_url;
+		if ( '/' === substr( $url_no_scheme, 0, 1 ) && '//' !== substr( $url_no_scheme, 0, 2 ) ) {
+			$prefix = (string) wp_parse_url( 'http:' . $dir_url, PHP_URL_PATH );
+		}
+
+		$remainder = ( '' !== $prefix && 0 === strpos( $url_no_scheme, $prefix ) ) ? substr( $url_no_scheme, strlen( $prefix ) ) : '';
+		$is_local  = '' !== $remainder && false === strpos( $remainder, '/' );
+
+		/**
+		 * Filters whether a variant URL may be built from an image URL.
+		 *
+		 * Di default solo gli URL della cartella uploads locale. Una CDN "pull" che
+		 * rispecchia l'intera cartella uploads, varianti comprese, può autorizzare il
+		 * proprio host restituendo true.
+		 *
+		 * @param bool   $is_local      Whether the URL points to the local uploads directory.
+		 * @param string $url           Image URL taken from src or srcset.
+		 * @param int    $attachment_id Attachment ID.
+		 */
+		if ( ! apply_filters( 'firepunch_variant_url_allowed', $is_local, $url, (int) $attachment_id ) ) {
+			return null;
+		}
+
+		return rawurldecode( wp_basename( $url ) );
+	}
+
+	/**
+	 * Removes the http(s) scheme so that http and https URLs compare equal.
+	 *
+	 * @param string $url URL.
+	 * @return string
+	 */
+	private function strip_url_scheme( $url ) {
+		return (string) preg_replace( '#^https?:#i', '', $url );
 	}
 
 	/**
@@ -1257,7 +1535,7 @@ class MB_AVIF_WebP_Optimizer {
 	 */
 	public function add_diagnostic_page() {
 		add_options_page(
-			__( 'Diagnostica FirePunch', 'firepunch-images-for-acf' ),
+			__( 'FirePunch Diagnostics', 'firepunch-images-for-acf' ),
 			__( 'FirePunch', 'firepunch-images-for-acf' ),
 			'manage_options',
 			'firepunch-images-for-acf',
@@ -1355,16 +1633,21 @@ class MB_AVIF_WebP_Optimizer {
 		}
 
 		// Final Synthesis Status
-		$supports_both      = ( $imagick_webp && $imagick_avif ) || ( $gd_webp && $gd_avif );
-		$supports_webp_only = ( $imagick_webp || $gd_webp ) && ! $supports_both;
+		// Stessa logica di generate_variants_for_file(): con Imagick attivo è lui l'editor
+		// primario e produce il WebP, mentre l'AVIF può arrivare anche da GD (motore
+		// ibrido). Solo senza Imagick GD fa entrambi i formati.
+		$supports_webp = $imagick_active ? $imagick_webp : $gd_webp;
+		$supports_avif = $imagick_active ? ( $imagick_avif || $gd_avif ) : $gd_avif;
 
-		if ( $supports_both ) {
+		if ( $supports_webp && $supports_avif ) {
 			$summary_title = __( 'Advanced Optimization (Full)', 'firepunch-images-for-acf' );
 			$summary_desc  = __( 'The server supports the generation of both next-gen formats WebP and AVIF from both JPG and PNG images.', 'firepunch-images-for-acf' );
 			$summary_class = 'notice-success';
-		} elseif ( $supports_webp_only ) {
+		} elseif ( $supports_webp || $supports_avif ) {
 			$summary_title = __( 'Partial Optimization', 'firepunch-images-for-acf' );
-			$summary_desc  = __( 'The server only supports the generation of the WebP format from JPG and PNG images. AVIF variants will not be generated.', 'firepunch-images-for-acf' );
+			$summary_desc  = $supports_webp
+				? __( 'The server only supports the generation of the WebP format from JPG and PNG images. AVIF variants will not be generated.', 'firepunch-images-for-acf' )
+				: __( 'The server only supports the generation of the AVIF format from JPG and PNG images. WebP variants will not be generated.', 'firepunch-images-for-acf' );
 			$summary_class = 'notice-warning';
 		} else {
 			$summary_title = __( 'No Optimization (Fallback)', 'firepunch-images-for-acf' );
@@ -1378,7 +1661,7 @@ class MB_AVIF_WebP_Optimizer {
 			<div class="card" style="max-width: 1080px; margin-top: 24px; border-radius: 16px;">
 				<h2 class="title" style="margin-top: 8px;"><?php esc_html_e( 'ℹ️ System Requirements', 'firepunch-images-for-acf' ); ?></h2>
             <p style="margin-top: 0px; margin-bottom: 16px; color: #646970;">
-               <?php esc_html_e( 'These are the your server details.', 'firepunch-images-for-acf' ); ?>
+               <?php esc_html_e( 'These are your server details.', 'firepunch-images-for-acf' ); ?>
             </p>
 				<table class="widefat striped" style="margin-top: 16px; margin-bottom: 8px; border-radius: 8px;">
 					<thead>
@@ -1469,9 +1752,6 @@ class MB_AVIF_WebP_Optimizer {
          </div>
 
          <?php
-         $supports_webp = $imagick_webp || $gd_webp;
-         $supports_avif = $imagick_avif || $gd_avif;
-
          if ( $supports_webp || $supports_avif ) {
             ?>
             <div class="card" style="max-width: 1080px; margin-top: 24px; border-radius: 16px;">
@@ -1507,7 +1787,7 @@ class MB_AVIF_WebP_Optimizer {
             <div class="card" style="max-width: 1080px; margin-top: 24px; border-radius: 16px;">
                <h2 class="title" style="margin-top: 6px; margin-bottom: 8px;"><?php esc_html_e( '🧑‍💻 How to use in ACF based WP custom theme development', 'firepunch-images-for-acf' ); ?></h2>
                <p style="margin-top: 0px; margin-bottom: 16px; color: #646970;">
-                  <?php echo wp_kses_post( __( 'The plugin provides a global function <code>wp_avif_img()</code> designed to integrate, inside a <code>&lt;picture&gt;</code> HTML tag, the next-gen format images (with fallbacks to standard formats) from an ACF image field.', 'firepunch-images-for-acf' ) ); ?>
+                  <?php echo wp_kses_post( __( 'The plugin provides a global function <code>firepunch_img()</code> designed to integrate, inside a <code>&lt;picture&gt;</code> HTML tag, the next-gen format images (with fallbacks to standard formats) from an ACF image field.', 'firepunch-images-for-acf' ) ); ?>
                </p>
 
                <?php
@@ -1533,9 +1813,9 @@ class MB_AVIF_WebP_Optimizer {
                <p style="margin-top: 0; color: #646970;"><?php esc_html_e( 'Use this approach to retrieve a specific ACF image field, while maintaining a fallback in case the plugin is uninstalled.', 'firepunch-images-for-acf' ); ?></p>
                <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #3582c4; overflow-x: auto; font-family: monospace; direction: ltr;"><code>&lt;figure&gt;
    &lt;?php if($acf_img_field): ?&gt;
-      &lt;?php if ( function_exists('wp_avif_img') ) {
+      &lt;?php if ( function_exists('firepunch_img') ) {
          $img_id = $acf_img_field['ID']; 
-         echo wp_avif_img($img_id);
+         echo firepunch_img($img_id);
       } else { ?&gt;
          &lt;img src="&lt;?php echo esc_url($acf_img_field['url']); ?&gt;" alt="&lt;?php echo esc_attr( $acf_img_field['alt'] ); ?&gt;" /&gt;
       &lt;?php } ?&gt;
@@ -1548,9 +1828,9 @@ class MB_AVIF_WebP_Optimizer {
                <p style="margin-top: 0; color: #646970;"><?php esc_html_e( 'Use this approach to request a specific image size (e.g., large) while also enabling native lazy loading.', 'firepunch-images-for-acf' ); ?></p>
                <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #3582c4; overflow-x: auto; font-family: monospace; direction: ltr;"><code>&lt;figure&gt;
    &lt;?php if($acf_img_field): ?&gt;
-      &lt;?php if ( function_exists('wp_avif_img') ) {
+      &lt;?php if ( function_exists('firepunch_img') ) {
          $img_id = $acf_img_field['ID']; 
-         echo wp_avif_img($img_id, 'large', 'lazy');
+         echo firepunch_img($img_id, 'large', 'lazy');
       } else { ?&gt;
          &lt;img loading="lazy" src="&lt;?php echo esc_url($acf_img_field['url']); ?&gt;" alt="&lt;?php echo esc_attr( $acf_img_field['alt'] ); ?&gt;" /&gt;
       &lt;?php } ?&gt;

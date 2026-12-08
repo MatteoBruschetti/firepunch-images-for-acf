@@ -4,7 +4,7 @@ Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
 Tested up to: 7.0
 Requires PHP: 8.1
-Stable tag: 2.2.5
+Stable tag: 2.2.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -22,7 +22,7 @@ https://www.youtube.com/watch?v=oEg8D7W3K1U
 
 1. **Automatic conversion:** The plugin intercepts JPG and PNG media uploads and generates variants asynchronously in the background, ensuring zero impact on server performance during your daily workflow.
 2. **Predictable URL Structure:** Converted AVIF and WebP variants are saved directly alongside the original media, making them instantly accessible by simply appending `.avif` or `.webp` to the original image URL. For example: `https://example.com/wp-content/uploads/immagine.jpg.webp` and `https://example.com/wp-content/uploads/immagine.jpg.avif`
-3. **Effortless Theme Integration:**  Simply call them inside your custom theme using the standard WordPress function `wp_get_attachment_image()` or the plugin's dedicated helper function `wp_avif_img()`.
+3. **Effortless Theme Integration:**  Simply call them inside your custom theme using the standard WordPress function `wp_get_attachment_image()` or the plugin's dedicated helper function `firepunch_img()`.
 4. **Smart HTML5 Fallback:** The plugin automatically rewrites the frontend output into a robust `<picture>` tag. The browser will dynamically load the best possible format based on user compatibility, seamlessly prioritizing **AVIF**, falling back to **WebP**, and using the original **JPG** or **PNG** as the ultimate safety fallback.
 
 ### Key Features:
@@ -61,23 +61,23 @@ Since version 2.2.5 the canonical name of this function is `firepunch_img()`. Th
 Practical Examples:
 
     // Standard output in 'large' size with native lazy loading
-    echo wp_avif_img( $image_id, 'large', 'lazy' );
+    echo firepunch_img( $image_id, 'large', 'lazy' );
 
     // Advanced output with custom CSS classes and specific Alt text
-    echo wp_avif_img( $image_id, 'full', array(
+    echo firepunch_img( $image_id, 'full', array(
         'class' => 'hero-banner-image',
         'alt'   => 'Optimized hero cover background'
     ) );
 
 = 3. Advanced Custom Fields (ACF) Integration =
-When creating an Image field in ACF, leave the **Return Format** to **Array**. This approach allows you to dynamically extract the attachment ID for the optimization engine while safely preserving a native standard HTML fallback. In your template file, write:
+The plugin needs the attachment ID. With the ACF **Return Format** set to **Image ID** pass the field value directly; with **Image Array**, the default shown below, read its `ID` key. The array also keeps a plain HTML fallback available in case the plugin is deactivated. In your template file, write:
 
 `
 <figure>
    <?php if($acf_img_field): ?>
-      <?php if ( function_exists('wp_avif_img') ) {
+      <?php if ( function_exists('firepunch_img') ) {
          $img_id = $acf_img_field['ID'];
-         echo wp_avif_img($img_id, 'large', 'lazy');
+         echo firepunch_img($img_id, 'large', 'lazy');
       } else { ?>
          <img loading="lazy" src="<?php echo esc_url($acf_img_field['url']); ?>" alt="<?php echo esc_attr( $acf_img_field['alt'] ); ?>" />
       <?php } ?>
@@ -89,7 +89,9 @@ When creating an Image field in ACF, leave the **Return Format** to **Array**. T
 == Frequently Asked Questions ==
 
 = Is the plugin retroactive? Does it optimize existing media library images? =
-Yes. To avoid crashing your server's CPU upon activation, the plugin does not run a massive bulk-generation script. Instead, it optimizes older images dynamically "on-the-fly" the first time a frontend user visits a page requesting them. Once generated, the variant metadata is cached in the DB, eliminating future file system checks.
+Not automatically, yet. Images uploaded before the plugin was activated are converted when their thumbnails are regenerated, for example with the Regenerate Thumbnails plugin or the `wp media regenerate` WP-CLI command, which run the same background conversion as a new upload. Until then they are served in their original format and nothing breaks. A built-in bulk conversion is planned for a future release.
+
+Earlier versions of this answer said that older images were converted on the fly the first time a visitor requested them. That was not accurate: the plugin only detected variants that already existed on disk.
 
 = How do I verify if images are being served in AVIF or WebP? =
 Visit your website's frontend, right-click on an image, and select "Inspect" from your browser developer tools. If you see your original <img> tag wrapped inside a modern <picture> block containing <source type="image/avif"> and <source type="image/webp"> tags, the plugin is working perfectly.
@@ -109,6 +111,29 @@ No. Deactivating the plugin simply removes the frontend filters, returning your 
 2. Mirror file variants successfully generated in the background inside the standard WordPress uploads folder.
 
 == Changelog ==
+
+= 2.2.6 =
+
+This release fixes several cases in which the picture tag could show a broken image, and corrects three statements of the 2.2.5 changelog that did not match what the code did.
+
+Fixes:
+
+* Images no longer break when a variant is missing. When a source in the picture tag points to a file that does not exist, the browser shows a broken image instead of falling back to the original. This could happen with crops that have no srcset (thumbnails and custom crops with their own proportions) whose variant was discarded, excluded or not yet generated, after editing an image in the WordPress image editor, and when images are served from an offload service or a CDN. Every variant URL is now checked against the variants registered for that exact file, and only URLs of the local uploads folder without a query string are extended.
+* A format is now offered only when every width listed in the srcset has it. A partially converted image used to force the browser to choose among the few converted widths, downloading a blurry small image on desktop or an oversized one on mobile.
+* The compression quality is now actually applied. When converting to another format WordPress resets the quality to its own default, so the AVIF quality 60 announced in 2.2.5 was never used: AVIF files were still encoded at 82, WebP at 86, and the `firepunch_variant_quality` filter had no effect. Newly converted AVIF files are noticeably lighter. Variants that already exist are not regenerated.
+* Images edited in the WordPress image editor (crop, rotate, scale, restore original) are now converted. The editor saves new files without regenerating the attachment metadata, so they never received variants, and the picture tag could point to variants of the previous file. The 2.2.5 changelog stated that this case was handled: it was not.
+* Replacing an image with a file of the same name, for example with Enable Media Replace, now regenerates its variants. Browsers supporting AVIF or WebP kept receiving the previous image.
+* A background conversion no longer overwrites changes made to the attachment metadata while it was running.
+* Images loaded by the theme through admin-ajax.php ("load more" buttons, filters, infinite scroll) now get the picture tag too.
+* The diagnostics page now recognizes the hybrid setup, ImageMagick for WebP and GD for AVIF, which it used to report as partial optimization.
+* Correction to the 2.2.5 changelog: PDF previews are not converted, and were not converted in 2.2.5 either.
+
+Developer notes:
+
+* New `firepunch_variant_url_allowed` filter. By default variants are offered only for images served from the local uploads folder; a pull CDN that mirrors the whole uploads folder, variants included, can return true to keep the picture tag.
+* The picture tag is now written without whitespace between its elements, which in inline layouts could add a visible gap.
+* The FAQ about existing images has been corrected: they are converted when their thumbnails are regenerated, not on the first page view.
+* Automated tests: `tests/bin/install-wp.sh` installs a throwaway WordPress on SQLite, then `phpunit` runs the suite. Tests and the WordPress.org Plugin Check now run on every push, and a release is deployed only if they pass.
 
 = 2.2.5 =
 
@@ -184,6 +209,9 @@ Developer notes:
 * Initial plugin release.
 
 == Upgrade Notice ==
+
+= 2.2.6 =
+Fixes cases in which the picture tag showed a broken image (crops without srcset, images edited in the WordPress editor, CDN and offload URLs), applies the announced AVIF quality for real, and converts edited and replaced images again. Recommended update.
 
 = 2.2.5 =
 Fixes a race condition that could permanently prevent a freshly uploaded image from getting a picture tag, and conversions killed by a server timeout are now resumed instead of being abandoned. GIFs are no longer converted, so animated GIFs keep animating. AVIF quality moves to 60 and variants heavier than the original are discarded, so expect lighter files. Recommended update.

@@ -8,6 +8,12 @@
 /.gitattributes
 /.distignore
 
+# Test e strumenti di sviluppo: non servono a chi installa il plugin.
+/tests
+/phpunit.xml.dist
+/.wp-test
+/.phpunit.result.cache
+
 # macOS Finder metadata: leaks local directory state, including the names of
 # sibling files that were never meant to be published.
 .DS_Store

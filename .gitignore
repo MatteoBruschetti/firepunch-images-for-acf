@@ -1,1 +1,5 @@
 .DS_Store
+
+# WordPress usa e getta creato da tests/bin/install-wp.sh
+/.wp-test/
+/.phpunit.result.cache
