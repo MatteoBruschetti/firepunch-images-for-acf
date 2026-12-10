@@ -1,4 +1,29 @@
-# Test con MySQL, Apache e nginx
+# Test di FirePunch
+
+## PHPUnit e demo in Codex Cloud
+
+Esegui i comandi dalla radice del branch da provare. Servono PHP 8.4 con GD (AVIF e WebP), PDO SQLite e le estensioni richieste da PHPUnit, oltre a `curl`, `unzip` e PHPUnit 12. Il job `latest` di GitHub usa anche Imagick.
+
+```sh
+git rev-parse HEAD
+php -v
+phpunit --version
+export WP_TEST_DIR="$PWD/.wp-test"
+tests/bin/install-wp.sh latest
+php -r 'require $argv[1] . "/wordpress/wp-includes/version.php"; echo "$wp_version\n";' "$WP_TEST_DIR"
+phpunit --display-skipped
+```
+
+Avvia la demo con `tests/bin/serve-demo.sh`. In un altro terminale Cloud, copia il percorso stampato come `Pagina demo` (per esempio `/?page_id=8`) e verifica la risposta sulla porta `8889`.
+
+```sh
+curl --fail --silent --show-error 'http://localhost:8889/?page_id=8' -o /tmp/firepunch-demo.html
+grep -oE '<(picture|source|img)([[:space:]][^>]*)?>' /tmp/firepunch-demo.html
+```
+
+In ogni `<picture>` verifica le sorgenti AVIF e WebP disponibili e il fallback `<img>` con il percorso JPEG o PNG originale. Per ciascun URL preso da `srcset` o `src`, esegui `curl --fail --silent --show-error -o /dev/null -w '%{http_code} %{content_type}\n' "$URL"`. Attendi `200` e il tipo corrispondente al file, per esempio `image/avif`, `image/webp` o `image/jpeg`. Il server della demo è in ascolto su `localhost:8889` nella macchina Cloud. In Codex Desktop puoi usare l'inoltro SSH della porta `8889` e aggiungere il percorso della pagina all'URL locale.
+
+## Docker con MySQL, Apache e nginx
 
 Avvia Docker prima di usare Compose. Su questo Mac il motore Docker gira in Colima e si avvia con `colima start`.
 
@@ -9,7 +34,10 @@ docker compose -f tests/docker/compose.yaml up -d --build --wait
 tests/docker/smoke.sh wp-cron
 tests/docker/smoke.sh action-scheduler
 tests/docker/server-smoke.sh
+docker compose -f tests/docker/compose.yaml down
 ```
+
+Il workflow **Docker integration smoke** esegue i tre script sulle PR e può essere avviato da **Actions → Docker integration smoke → Run workflow**. In caso di errore raccoglie `docker compose logs` nell'artifact `firepunch-compose-logs`. La pulizia del laboratorio GitHub rimuove anche i volumi temporanei. In locale, esegui `docker compose -f tests/docker/compose.yaml logs --no-color` prima di fermare i container se una prova fallisce.
 
 Il primo test installa WordPress e popola la demo. Ogni esecuzione importa poi una foto di prova e attende che la coda persistente registri le varianti. Il servizio `cron` richiama `wp-cron.php` in background. Con Action Scheduler il test controlla anche che dopo l’importazione risulti completata una nuova esecuzione del worker. Entrambi i test verificano le risposte HTTP e il `Content-Type` delle varianti generate.
 
@@ -33,8 +61,36 @@ unset COMPOSE_PROJECT_NAME FIREPUNCH_WP_IMAGE FIREPUNCH_FPM_IMAGE FIREPUNCH_APAC
 
 Il test usa Action Scheduler 3.8.2 su WordPress 6.4 e 3.9.3 sulle versioni più recenti. `down` ferma i servizi e conserva database e media. Quando torni alla versione precedente di WordPress, usa un progetto Compose separato per evitare di riutilizzare il database aggiornato.
 
-## Staging con media reali
+## Deploy sul WordPress di staging
+
+Dopo il merge di `staging.yml` in `main`, crea l'environment `staging` in **Settings → Environments**. Nelle regole di deploy seleziona il solo branch `main`. Puoi aggiungere revisori obbligatori se vuoi approvare ogni deploy. Configura questi valori nell'environment GitHub.
+
+| Tipo | Nome | Valore |
+| --- | --- | --- |
+| Secret | `STAGING_SSH_KEY` | Chiave privata del solo utente di deploy, utilizzabile da SSH senza prompt. |
+| Secret | `STAGING_SSH_KNOWN_HOSTS` | Riga `known_hosts` con la chiave pubblica dell'host, verificata con l'hosting. Con una porta diversa da 22, usa `[host]:porta` come nome host nella riga. |
+| Variabile | `STAGING_HOST` | Nome DNS o indirizzo dell'host SSH. |
+| Variabile | `STAGING_PORT` | Porta SSH, ad esempio `22`. |
+| Variabile | `STAGING_SSH_USER` | Utente SSH con permessi per installare il plugin sul sito di prova. |
+| Variabile | `STAGING_WP_PATH` | Percorso assoluto della directory WordPress sul server. |
+| Variabile | `STAGING_URL` | URL HTTP(S) della home di staging, raggiungibile dal runner GitHub. |
+
+Il server deve essere raggiungibile via SSH dal runner e avere una shell POSIX, `base64` e WP-CLI disponibili nelle sessioni SSH senza TTY. Tieni i tag `v*` e le credenziali SVN per le release WordPress.org.
+
+Pubblica il commit candidato su un branch di questo repository. In **Actions → Deploy FirePunch to staging → Run workflow** seleziona `main` e inserisci lo SHA completo. Da terminale, dalla radice del repository puoi usare il commit corrente se è già pubblicato.
+
+```sh
+git rev-parse HEAD
+gh workflow run staging.yml --ref main -f commit_sha="$(git rev-parse HEAD)"
+gh run list --workflow staging.yml --limit 5
+```
+
+Il primo job prepara lo ZIP con i file del plugin del commit candidato. Il job `deploy` usa il workflow da `main`, attende il suo turno, verifica la chiave host e installa lo ZIP con WP-CLI. Il riepilogo riporta SHA, versione, stato di attivazione, URL ed esito HTTP. Se manca un valore, il job elenca i nomi prima di connettersi. Per ripristinare una versione, ripeti il dispatch con lo SHA del commit già verificato, mantenendolo raggiungibile da un branch del repository.
+
+### Verifica con media reali
 
 Per uno staging locale usa una copia già anonimizzata del database e di `wp-content`, inclusi il tema e i plugin necessari a riprodurre ACF, i ritagli e il page builder. Conserva l'archivio fuori dal repository pubblico e importalo in un progetto Compose dedicato. Prima di aprire il sito, verifica che email, webhook e integrazioni di produzione siano disattivati nella copia.
 
-Per uno staging su hosting condiviso servono l'URL e un accesso dedicato alla copia. SSH e WP-CLI consentono di confrontare le code, il PHP dell'hosting e i log prima e dopo l'upload. Con una foto JPEG CMYK, un PNG grande e una pagina che usa ritagli ACF, verifica le varianti nella Media Library e le risposte del server per gli URL nel markup. I test automatizzati qui sopra sono destinati al laboratorio con dati di prova.
+Dopo il deploy, carica una foto JPEG (anche CMYK se rappresentativa) e un PNG con trasparenza dalla Libreria media. Puoi usare anche `wp --path="$STAGING_WP_PATH" --url="$STAGING_URL" media import foto.jpg trasparenza.png --porcelain` sul server. Attendi il worker di FirePunch e verifica lo stato e le varianti dei due allegati nella Libreria media. Se la coda resta in attesa, registra l'esito prima di provare la conversione diretta tramite `wp --path="$STAGING_WP_PATH" --url="$STAGING_URL" firepunch convert --ids=42,43` sostituendo gli ID di esempio.
+
+Inserisci le immagini in una pagina di prova con blocchi Immagine Gutenberg o con campi ACF usando gli ID degli allegati. Apri la pagina e controlla il rendering e gli URL delle varianti. In modalità markup controlla `<picture>`, i `Content-Type` delle sorgenti e il fallback. In modalità server invia `Accept: image/avif,image/webp` all'URL originale e ripeti con `Accept: image/jpeg,image/png` per verificare la risposta di fallback. Registra gli ID dei due allegati, l'URL della pagina, lo stato della coda e gli esiti HTTP. Elimina la pagina e gli allegati di prova a verifica conclusa.
