@@ -8,6 +8,10 @@ on:
         description: Expected active FirePunch version on staging
         required: true
         type: string
+      preview_block_theme:
+        description: Use Twenty Twenty-Five on the temporary Gutenberg page
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -44,6 +48,7 @@ jobs:
         run: bash tests/staging/smoke.sh
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
+          PREVIEW_BLOCK_THEME: ${{ inputs.preview_block_theme }}
           STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
           STAGING_SSH_KNOWN_HOSTS: ${{ secrets.STAGING_SSH_KNOWN_HOSTS }}
           STAGING_HOST: ${{ vars.STAGING_HOST }}

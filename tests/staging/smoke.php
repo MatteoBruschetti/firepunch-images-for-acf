@@ -7,6 +7,13 @@ if ( ! preg_match( '/^firepunch-smoke-[0-9a-f]{24}$/D', $token ) || untrailingsl
 }
 
 const FIREPUNCH_SMOKE_META = '_firepunch_staging_smoke';
+const FIREPUNCH_SMOKE_THEME = 'twentytwentyfive';
+
+$preview_file = WPMU_PLUGIN_DIR . '/' . $token . '.php';
+
+function firepunch_smoke_preview_url( $page, $token ) {
+	return add_query_arg( 'firepunch_smoke_theme', $token, get_permalink( $page ) );
+}
 
 function firepunch_smoke_ids( $type, $token ) {
 	return get_posts(
@@ -23,6 +30,16 @@ function firepunch_smoke_ids( $type, $token ) {
 
 if ( 'cleanup' === $operation ) {
 	$failed = array();
+	foreach ( array( $preview_file, $preview_file . '.tmp' ) as $file ) {
+		if ( is_file( $file ) && ! unlink( $file ) ) {
+			$failed[] = basename( $file );
+		}
+	}
+	if ( is_file( __DIR__ . '/created-mu-directory' ) && 2 === count( scandir( WPMU_PLUGIN_DIR ) ?: array() ) ) {
+		if ( ! rmdir( WPMU_PLUGIN_DIR ) ) {
+			$failed[] = 'empty mu-plugins directory';
+		}
+	}
 	foreach ( array( 'page', 'attachment' ) as $type ) {
 		foreach ( firepunch_smoke_ids( $type, $token ) as $id ) {
 			if ( wp_delete_post( $id, true ) ) {
@@ -33,7 +50,7 @@ if ( 'cleanup' === $operation ) {
 		}
 	}
 	if ( $failed ) {
-		WP_CLI::error( 'Could not remove test IDs ' . implode( ', ', $failed ) );
+		WP_CLI::error( 'Could not remove test data: ' . implode( ', ', $failed ) );
 	}
 	return;
 }
@@ -96,6 +113,57 @@ if ( 'create' === $operation ) {
 	return;
 }
 
+if ( 'preview' === $operation ) {
+	$pages = firepunch_smoke_ids( 'page', $token );
+	$theme = wp_get_theme( FIREPUNCH_SMOKE_THEME );
+	if ( 1 !== count( $pages ) || ! $theme->is_block_theme() ) {
+		WP_CLI::error( 'The block theme or the single test page is missing.' );
+	}
+	$template = $theme->get_stylesheet_directory() . '/templates/page.html';
+	if ( ! is_readable( $template ) || ! has_block( 'core/post-content', file_get_contents( $template ) ) ) {
+		WP_CLI::error( 'The alternate page template has no Post Content block.' );
+	}
+	$page = $pages[0];
+	if ( ! has_block( 'core/image', get_post_field( 'post_content', $page, 'raw' ) ) ) {
+		WP_CLI::error( 'The test page did not save its Gutenberg image blocks.' );
+	}
+	if ( ! is_dir( WPMU_PLUGIN_DIR ) ) {
+		if ( ! wp_mkdir_p( WPMU_PLUGIN_DIR ) || ! touch( __DIR__ . '/created-mu-directory' ) ) {
+			WP_CLI::error( 'Could not prepare the staging mu-plugins directory.' );
+		}
+	}
+	$parts = wp_parse_url( firepunch_smoke_preview_url( $page, $token ) );
+	$config = array(
+		'request' => ( $parts['path'] ?? '/' ) . '?' . $parts['query'],
+		'theme'   => FIREPUNCH_SMOKE_THEME,
+		'page'    => $page,
+	);
+	$code = <<<'PHP'
+<?php
+( static function ( $config ) {
+	if ( 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) || $config['request'] !== ( $_SERVER['REQUEST_URI'] ?? '' ) ) {
+		return;
+	}
+	$theme = static function () use ( $config ) { return $config['theme']; };
+	add_filter( 'pre_option_template', $theme );
+	add_filter( 'pre_option_stylesheet', $theme );
+	add_filter( 'render_block_core/post-content', static function ( $content ) use ( $config ) {
+		if ( is_page( $config['page'] ) && get_stylesheet() === $config['theme'] ) {
+			$content = '<span hidden data-firepunch-post-content="' . esc_attr( $config['theme'] ) . '"></span>' . $content;
+		}
+		return $content;
+	} );
+} )(
+PHP;
+	$temporary = $preview_file . '.tmp';
+	if ( file_exists( $preview_file ) || false === file_put_contents( $temporary, $code . var_export( $config, true ) . ' );' )
+		|| ! chmod( $temporary, 0644 ) || ! rename( $temporary, $preview_file ) ) {
+		WP_CLI::error( 'Could not install the temporary theme preview.' );
+	}
+	WP_CLI::log( 'Twenty Twenty-Five templates/page.html contains Post Content. Preview limited to the staging test page.' );
+	return;
+}
+
 if ( 'status' !== $operation ) {
 	WP_CLI::error( 'Unknown staging smoke test operation.' );
 }
@@ -152,8 +220,9 @@ if ( $pending ) {
 
 echo wp_json_encode(
 	array(
-		'page'   => get_permalink( $pages[0] ),
-		'server' => ! empty( get_option( 'firepunch_server_delivery' )['mode'] ),
-		'images' => $images,
+		'page'          => is_file( $preview_file ) ? firepunch_smoke_preview_url( $pages[0], $token ) : get_permalink( $pages[0] ),
+		'preview_theme' => is_file( $preview_file ) ? FIREPUNCH_SMOKE_THEME : '',
+		'server'        => ! empty( get_option( 'firepunch_server_delivery' )['mode'] ),
+		'images'        => $images,
 	)
 );
