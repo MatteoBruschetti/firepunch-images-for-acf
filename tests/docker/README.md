@@ -89,6 +89,14 @@ Il primo job prepara lo ZIP con i file del plugin del commit candidato. Il job `
 
 ### Verifica con media reali
 
+Per il collaudo automatico, avvia **Actions → FirePunch staging smoke test → Run workflow** da `main` e indica la versione FirePunch già attiva. Il job usa lo stesso environment `staging` del deploy e attende che eventuali deploy finiscano. Puoi lanciarlo anche da terminale.
+
+```sh
+gh workflow run staging-smoke.yml --ref main -f expected_version=2.4.1
+```
+
+Il test importa un JPEG e un PNG con WP-CLI, pubblica una pagina Gutenberg temporanea e attende fino a cinque minuti che la coda configurata elabori gli allegati. Dal runner GitHub controlla le sorgenti AVIF e WebP, il `Content-Type` e il fallback identico al file originale. Elimina la pagina e gli allegati contrassegnati con il token di collaudo anche se una verifica fallisce. In caso di interruzione della connessione durante la pulizia, il riepilogo riporta il token e il log riporta gli ID da recuperare.
+
 Per uno staging locale usa una copia già anonimizzata del database e di `wp-content`, inclusi il tema e i plugin necessari a riprodurre ACF, i ritagli e il page builder. Conserva l'archivio fuori dal repository pubblico e importalo in un progetto Compose dedicato. Prima di aprire il sito, verifica che email, webhook e integrazioni di produzione siano disattivati nella copia.
 
 Dopo il deploy, carica una foto JPEG (anche CMYK se rappresentativa) e un PNG con trasparenza dalla Libreria media. Puoi usare anche `wp --path="$STAGING_WP_PATH" --url="$STAGING_URL" media import foto.jpg trasparenza.png --porcelain` sul server. Attendi il worker di FirePunch e verifica lo stato e le varianti dei due allegati nella Libreria media. Se la coda resta in attesa, registra l'esito prima di provare la conversione diretta tramite `wp --path="$STAGING_WP_PATH" --url="$STAGING_URL" firepunch convert --ids=42,43` sostituendo gli ID di esempio.
