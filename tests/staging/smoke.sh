@@ -21,6 +21,11 @@ cd "$(dirname "$0")"
 umask 077
 work=$(mktemp -d)
 remote_dir=
+active_theme=
+skip_themes=
+if [[ "${PREVIEW_BLOCK_THEME:-false}" == true ]]; then
+	skip_themes=--skip-themes
+fi
 token="firepunch-smoke-$(openssl rand -hex 12)"
 printf '%s\n' "$STAGING_SSH_KEY" > "$work/key"
 printf '%s\n' "$STAGING_SSH_KNOWN_HOSTS" > "$work/known_hosts"
@@ -39,8 +44,11 @@ remote() {
 		wp_path=\$(printf '%s' '$wp_path' | base64 -d)
 		site_url=\$(printf '%s' '$site_url' | base64 -d)
 		work=\$(printf '%s' '$remote_dir' | base64 -d)
+		wp_at_site() {
+			wp --path=\"\$wp_path\" --url=\"\$site_url\" \"\$@\"
+		}
 		wp_test() {
-			wp --path=\"\$wp_path\" --url=\"\$site_url\" eval-file \"\$work/smoke.php\" \\
+			wp_at_site $skip_themes eval-file \"\$work/smoke.php\" \\
 				\"\$1\" '$token' '$EXPECTED_VERSION' \"\$site_url\"
 		}
 		$1"
@@ -49,12 +57,26 @@ remote() {
 cleanup() {
 	local result=$?
 	if [[ -n "$remote_dir" ]]; then
-		if remote 'if [ -f "$work/smoke.php" ]; then wp_test cleanup; fi; rm -rf "$work"'; then
+		if remote 'status=0
+			if [ -f "$work/smoke.php" ]; then wp_test cleanup || status=1; fi
+			if [ -f "$work/remove-preview-theme" ] && wp_at_site theme is-installed twentytwentyfive; then
+				wp_at_site theme delete twentytwentyfive || status=1
+			fi
+			if [ "$status" = 0 ]; then rm -rf "$work"; fi
+			exit "$status"'; then
 			echo '- Contenuti temporanei di questo collaudo rimossi.' >> "$GITHUB_STEP_SUMMARY"
 		else
 			echo "::error::Cleanup failed for $token. See the run log for the test content IDs."
 			printf -- '- Pulizia incompleta per `%s`.\n' "$token" >> "$GITHUB_STEP_SUMMARY"
 			result=1
+		fi
+		if [[ -n "$active_theme" ]]; then
+			if [[ $(remote 'wp_at_site option get stylesheet') == "$active_theme" ]]; then
+				printf -- '- Tema attivo dello staging confermato dopo la pulizia `%s`.\n' "$active_theme" | tee -a "$GITHUB_STEP_SUMMARY"
+			else
+				echo '::error::The original staging theme could not be confirmed after cleanup.'
+				result=1
+			fi
 		fi
 	fi
 	rm -rf "$work"
@@ -81,7 +103,22 @@ if [[ ! "$temp_path" =~ ^/tmp/$token\.[a-zA-Z0-9]{8}$ ]]; then
 fi
 remote_dir=$(printf '%s' "$temp_path" | base64 -w0)
 tar -c -f - smoke.php -C "$work" photo.jpg transparent.png | remote 'tar -xf - -C "$work"'
+if [[ -n "$skip_themes" ]]; then
+	active_theme=$(remote 'wp_at_site option get stylesheet')
+	if ! remote 'wp_at_site theme is-installed twentytwentyfive'; then
+		curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+			--max-time 60 --output "$work/twentytwentyfive.zip" https://downloads.wordpress.org/theme/twentytwentyfive.zip
+		remote 'cat > "$work/twentytwentyfive.zip"
+			if ! wp_at_site theme is-installed twentytwentyfive; then
+				touch "$work/remove-preview-theme"
+				wp_at_site theme install "$work/twentytwentyfive.zip"
+			fi' < "$work/twentytwentyfive.zip"
+	fi
+fi
 remote 'wp_test create'
+if [[ -n "$skip_themes" ]]; then
+	remote 'wp_test preview'
+fi
 printf -- '- FirePunch `%s` attivo. Import JPEG e PNG e creazione della pagina Gutenberg riusciti.\n' \
 	"$EXPECTED_VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
 

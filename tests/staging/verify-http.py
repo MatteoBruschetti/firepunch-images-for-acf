@@ -63,6 +63,7 @@ class GutenbergImages(HTMLParser):
         self.noscript = False
         self.in_title = False
         self.title = ''
+        self.post_content_theme = ''
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -78,6 +79,8 @@ class GutenbergImages(HTMLParser):
             self.noscript = True
         elif tag == 'title':
             self.in_title = True
+        elif tag == 'span' and attrs.get('data-firepunch-post-content'):
+            self.post_content_theme = attrs['data-firepunch-post-content']
 
     def handle_endtag(self, tag):
         if tag == 'picture':
@@ -161,6 +164,13 @@ def verify(site, manifest):
         errors.append(f'Gutenberg page: {error}')
     else:
         print(f'- Pagina Gutenberg <{page}> raggiungibile con HTTP 200.', flush=True)
+        preview_theme = manifest.get('preview_theme')
+        if preview_theme:
+            if markup.post_content_theme == preview_theme:
+                print(f'- Il tema `{preview_theme}` ha eseguito il blocco Post Content nel frontend.', flush=True)
+            else:
+                errors.append(f'The Post Content block did not render with {preview_theme}. '
+                              f'Page title: {markup.title.strip()!r}.')
         for image in images:
             try:
                 verify_gutenberg_image(site, page, markup, image, manifest['server'])
