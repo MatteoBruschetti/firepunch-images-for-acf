@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FirePunch | Instant AVIF & WebP images for Advanced Custom Fields developers
  * Description: Automatic and asynchronous AVIF & WebP image optimization for ACF custom themes.
- * Version:     2.4.0
+ * Version:     2.4.1
  * Author:      Matteo Bruschetti
  * Author URI:  https://matteobruschetti.it
  * License:     GPLv2 or later
@@ -38,7 +38,7 @@ require_once __DIR__ . '/includes/trait-firepunch-server-delivery.php';
 class MB_AVIF_WebP_Optimizer {
 	use FirePunch_Server_Delivery;
 
-	const VERSION         = '2.4.0';
+	const VERSION         = '2.4.1';
 	const STATE_META      = '_firepunch';
 	const SCAN_OPTION     = 'firepunch_library_scan';
 	const SETTINGS_OPTION = 'firepunch_settings';
@@ -56,6 +56,7 @@ class MB_AVIF_WebP_Optimizer {
 	const MAX_ATTEMPTS    = 3;
 
 	private static $instance = null;
+	private $missing_variants = array();
 
 	/**
 	 * Get the singleton instance.
@@ -79,6 +80,8 @@ class MB_AVIF_WebP_Optimizer {
 		add_filter( 'the_content', array( $this, 'filter_content_images' ), 13 );
 		add_filter( 'acf_the_content', array( $this, 'filter_content_images' ), 13 );
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_content_style' ) );
+		add_action( 'added_post_meta', array( $this, 'handle_attachment_file_claim' ), 10, 4 );
+		add_action( 'updated_post_meta', array( $this, 'handle_attachment_file_claim' ), 10, 4 );
 		add_action( 'delete_attachment', array( $this, 'cleanup_variants_on_delete' ) );
 
 		add_filter( 'cron_schedules', array( $this, 'cron_intervals' ) );
@@ -86,6 +89,7 @@ class MB_AVIF_WebP_Optimizer {
 		add_action( 'init', array( $this, 'serve_negotiated_image' ), 0 );
 		add_action( self::WORKER_HOOK, array( $this, 'process_queue' ) );
 		add_action( self::ASYNC_HOOK, array( $this, 'process_queue' ) );
+		add_action( 'shutdown', array( $this, 'queue_missing_variants' ) );
 
 		add_action( 'admin_post_firepunch_convert_library', array( $this, 'start_library_conversion' ) );
 		add_action( 'admin_post_firepunch_http_test', array( $this, 'request_http_test' ) );
@@ -120,7 +124,6 @@ class MB_AVIF_WebP_Optimizer {
 	 */
 	public function generate_variants_on_upload( $metadata, $attachment_id ) {
 		if ( ! empty( $metadata['file'] ) && $this->is_convertible_attachment( $attachment_id ) ) {
-			$this->cleanup_orphaned_variants( $attachment_id, $metadata );
 			// A regeneration can overwrite a source at the same path and within
 			// the same filesystem timestamp. Re-encode known attachments in that case.
 			$state = $this->get_state( $attachment_id );
@@ -146,7 +149,6 @@ class MB_AVIF_WebP_Optimizer {
 		}
 
 		if ( $files !== $this->get_source_files( $stored ) ) {
-			$this->cleanup_orphaned_variants( $attachment_id, $data );
 			$this->enqueue_attachment( $attachment_id, false, $files );
 		} else {
 			$state = $this->get_state( $attachment_id );
@@ -246,27 +248,83 @@ class MB_AVIF_WebP_Optimizer {
 				return false;
 			}
 
-			return (bool) update_post_meta(
-				$attachment_id,
-				self::STATE_META,
-				array(
-					'status'       => 'queued',
-					'revision'     => wp_generate_uuid4(),
-					'updated'      => time(),
-					'layout'       => $layout,
-					'force'        => $force || ! empty( $previous['force'] ),
-					'prior_hash'   => $previous['hash'] ?? $previous['prior_hash'] ?? '',
-					'prior_layout' => ( $previous['layout'] ?? array() ) ?: ( $previous['prior_layout'] ?? array() ),
-					'temporary'    => $previous['temporary'] ?? '',
-					'files'        => array(),
-					'attempts'     => 0,
-				)
-			);
+			return $this->save_queued_state( $attachment_id, $previous, $force, $layout );
 		} finally {
 			$this->release_lock( $lock );
 			if ( null === $expected_revision ) {
 				$this->wake_worker();
 			}
+		}
+	}
+
+	/** Called under the state lock, including when a Media Library import takes over a variant. */
+	private function save_queued_state( $attachment_id, $previous, $force, $layout ) {
+		$owned = $previous['owned'] ?? array();
+		if ( $layout && $owned ) {
+			$base = trailingslashit( wp_get_upload_dir()['basedir'] );
+			foreach ( array_diff( array_keys( $owned ), $layout ) as $file ) {
+				if ( ! file_exists( $base . $file ) ) {
+					$this->delete_owned_variants( $file, $owned[ $file ] );
+					unset( $owned[ $file ] );
+				}
+			}
+		}
+
+		return (bool) update_post_meta(
+			$attachment_id,
+			self::STATE_META,
+			array(
+				'status'       => 'queued',
+				'revision'     => wp_generate_uuid4(),
+				'updated'      => time(),
+				'layout'       => $layout,
+				'force'        => $force || ! empty( $previous['force'] ),
+				'owned'        => $owned,
+				'prior_hash'   => $previous['hash'] ?? $previous['prior_hash'] ?? '',
+				'prior_layout' => ( $previous['layout'] ?? array() ) ?: ( $previous['prior_layout'] ?? array() ),
+				'temporary'    => $previous['temporary'] ?? '',
+				'files'        => array(),
+				'attempts'     => 0,
+			)
+		);
+	}
+
+	public function handle_attachment_file_claim( $meta_id, $attachment_id, $key, $value ) {
+		if ( '_wp_attached_file' !== $key || ! is_string( $value ) || ! preg_match( '/\.(avif|webp)$/iD', $value, $match )
+			|| 'attachment' !== get_post_type( $attachment_id ) ) {
+			return;
+		}
+
+		$file   = _wp_relative_upload_path( $value );
+		$format = strtolower( $match[1] );
+		$source = substr( $file, 0, -strlen( $match[0] ) );
+		// Canonical destinations are keyed by source. Alternate destinations carry a UUID.
+		$needle = preg_match( '/^firepunch-([0-9a-f-]{36})$/iD', wp_basename( $source ), $token ) ? $token[1] : $source;
+		$lock   = $this->acquire_lock( 'state' );
+		if ( false === $lock ) {
+			return;
+		}
+		$queued = false;
+		try {
+			global $wpdb;
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Find possible owners only when registering a next-gen attachment. Verify its exact recorded path below.
+			$ids = $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM $wpdb->postmeta WHERE meta_key = %s AND meta_value LIKE %s", self::STATE_META, '%' . $wpdb->esc_like( $needle ) . '%' ) );
+			foreach ( $ids as $id ) {
+				$state = $this->get_state( $id, true );
+				foreach ( $state['owned'] ?? array() as $path => $records ) {
+					$variant = $this->variant_location( $path, $format, $records[ $format ] ?? array() );
+					if ( null !== $variant && 0 === strcasecmp( $variant, $file ) ) {
+						unset( $state['owned'][ $path ][ $format ] );
+						$queued = $this->save_queued_state( $id, $state, false, array() ) || $queued;
+						break;
+					}
+				}
+			}
+		} finally {
+			$this->release_lock( $lock );
+		}
+		if ( $queued ) {
+			$this->wake_worker();
 		}
 	}
 
@@ -308,6 +366,66 @@ class MB_AVIF_WebP_Optimizer {
 			} else {
 				as_enqueue_async_action( self::ASYNC_HOOK, array(), 'firepunch', true );
 			}
+		}
+	}
+
+	/** Recheck reported misses after rendering, then let the existing worker repair them. */
+	public function queue_missing_variants() {
+		$pending = $this->missing_variants;
+		$this->missing_variants = array();
+		foreach ( $pending as $blog_id => $attachments ) {
+			$switched = get_current_blog_id() !== $blog_id;
+			if ( $switched ) {
+				switch_to_blog( $blog_id );
+			}
+			try {
+				$queued = false;
+				foreach ( $attachments as $id => $files ) {
+					$queued = $this->requeue_missing_variants( $id, $files ) || $queued;
+				}
+				if ( $queued ) {
+					$this->wake_worker();
+				}
+			} finally {
+				if ( $switched ) {
+					restore_current_blog();
+				}
+			}
+		}
+	}
+
+	private function requeue_missing_variants( $id, $files ) {
+		$lock = $this->acquire_lock( 'state' );
+		if ( false === $lock ) {
+			return false;
+		}
+		try {
+			$state   = $this->get_state( $id, true );
+			$base    = trailingslashit( wp_get_upload_dir()['basedir'] );
+			$changed = false;
+			foreach ( $files as $file => $formats ) {
+				foreach ( $formats as $format => $_ ) {
+					$record = $state['owned'][ $file ][ $format ] ?? array();
+					$path   = $this->variant_location( $base . $file, $format, $record );
+					if ( ! $path || empty( $state['files'][ $file ][ $format ] ) || $this->variant_file_available( $path ) ) {
+						continue;
+					}
+					unset( $state['files'][ $file ][ $format ], $state['files'][ $file ]['variant_digests'][ $format ] );
+					$changed = true;
+				}
+			}
+			if ( ! $changed ) {
+				return false;
+			}
+
+			// Keep the other published candidates usable while the worker repairs this one.
+			$state['status']   = 'queued';
+			$state['revision'] = wp_generate_uuid4();
+			$state['updated']  = time();
+			$state['attempts'] = 0;
+			return (bool) update_post_meta( $id, self::STATE_META, $state );
+		} finally {
+			$this->release_lock( $lock );
 		}
 	}
 
@@ -424,6 +542,7 @@ class MB_AVIF_WebP_Optimizer {
 			'sha256',
 			wp_json_encode(
 				array(
+					'owned-variants-v1', // Rebuild legacy plans whose filenames were inferred.
 					$plan,
 					wp_image_editor_supports( array( 'mime_type' => 'image/webp' ) ),
 					wp_image_editor_supports( array( 'mime_type' => 'image/avif' ) ),
@@ -450,34 +569,16 @@ class MB_AVIF_WebP_Optimizer {
 
 			if ( '' !== $source ) {
 				$temporary = $current['temporary'] ?? '';
-				$target    = $source . '.' . $format;
 
-			if ( $state['files'][ $file ]['stamp'] !== $this->source_stamp( $source )
-				|| ( ! empty( $state['files'][ $file ]['digest'] ) && $state['files'][ $file ]['digest'] !== $this->file_digest( $source ) )
-			) {
+				if ( $state['files'][ $file ]['stamp'] !== $this->source_stamp( $source )
+					|| ( ! empty( $state['files'][ $file ]['digest'] ) && $state['files'][ $file ]['digest'] !== $this->file_digest( $source ) )
+				) {
 					$state['status']   = 'queued';
 					$state['files']    = array();
 					$state['attempts'] = 0;
 					$state['force']    = true;
 				} else {
-					// Both paths are next to the validated source, on the same filesystem.
-					// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename, WordPress.PHP.NoSilencedErrors.Discouraged
-					if ( is_int( $result ) && $result > 0 && $temporary && ! @rename( $temporary, $target ) ) {
-						$result = new WP_Error( 'firepunch_publish', __( 'Could not publish the converted file.', 'firepunch-images-for-acf' ) );
-					}
-
-					if ( is_wp_error( $result ) ) {
-						$state['error'] = $result->get_error_message();
-					}
-
-					if ( ( 0 === $result || ( $state['force'] && is_wp_error( $result ) ) ) && is_file( $target ) ) {
-						wp_delete_file( $target );
-					}
-
-					$state['files'][ $file ][ $format ] = is_int( $result ) ? $result : 0;
-				if ( ! empty( $state['server_verified'] ) && is_int( $result ) && $result > 0 ) {
-					$state['files'][ $file ]['variant_digests'][ $format ] = $this->file_digest( $target );
-				}
+					$this->record_variant_result( $state, $file, $format, $temporary, $result );
 					$state['attempts'] = 1;
 				}
 
@@ -491,6 +592,42 @@ class MB_AVIF_WebP_Optimizer {
 			return update_post_meta( $id, self::STATE_META, $state ) ? $state : false;
 		} finally {
 			$this->release_lock( $lock );
+		}
+	}
+
+	/** Commit an encode or reuse decision while the attachment revision is locked. */
+	private function record_variant_result( &$state, $file, $format, $temporary, $result ) {
+		$record = $state['owned'][ $file ][ $format ] ?? array();
+		$target = $this->owned_variant_path( $file, $format, $record );
+
+		if ( is_int( $result ) && $result > 0 ) {
+			if ( $temporary ) {
+				$published = $this->publish_variant( $file, $format, $temporary, $target, $record );
+				if ( is_wp_error( $published ) ) {
+					$result = $published;
+				} else {
+					$record = $published;
+					$state['owned'][ $file ][ $format ] = $record;
+				}
+			} elseif ( ! $target ) {
+				// The file changed hands between the reuse check and publication.
+				$state['status'] = 'queued';
+				$state['force']  = true;
+				$state['files']  = array();
+				return;
+			}
+		}
+
+		if ( is_wp_error( $result ) ) {
+			$state['error'] = $result->get_error_message();
+		}
+		if ( $target && ( 0 === $result || ( $state['force'] && is_wp_error( $result ) ) ) ) {
+			wp_delete_file( $target );
+			unset( $state['owned'][ $file ][ $format ] );
+		}
+		$state['files'][ $file ][ $format ] = is_int( $result ) ? $result : 0;
+		if ( ! empty( $state['server_verified'] ) && is_int( $result ) && $result > 0 ) {
+			$state['files'][ $file ]['variant_digests'][ $format ] = $record['digest'];
 		}
 	}
 
@@ -588,7 +725,6 @@ class MB_AVIF_WebP_Optimizer {
 				$state['files'][ $file ]['bytes'] = $stamp['size'] ?? 0;
 				$state['temporary']              = '';
 				$result                          = 0;
-				$target                          = $path . '.' . $format;
 
 				if ( empty( $stamp ) ) {
 					$state['error'] = __( 'One or more source files are unavailable in local uploads.', 'firepunch-images-for-acf' );
@@ -599,8 +735,9 @@ class MB_AVIF_WebP_Optimizer {
 					$state['files'][ $file ]['digest'] = $this->file_digest( $path );
 				}
 
-				$fresh = $this->has_fresh_variant( $path, $target );
-				if ( ! $state['force'] && $fresh ) {
+				$record = $state['owned'][ $file ][ $format ] ?? array();
+				$target = ! $state['force'] ? $this->owned_variant_path( $file, $format, $record ) : null;
+				if ( $target && $this->has_fresh_variant( $path, $target ) ) {
 					$result = (int) filesize( $target );
 				} else {
 					$state['temporary'] = dirname( $path ) . '/.firepunch-' . wp_generate_uuid4() . '.' . $format;
@@ -608,10 +745,6 @@ class MB_AVIF_WebP_Optimizer {
 						return;
 					}
 
-					// A stale sibling must not remain available after a failed regeneration.
-					if ( ! $fresh && is_file( $target ) ) {
-						wp_delete_file( $target );
-					}
 					$result = $this->encode_variant( $path, $state['temporary'], $format, $qualities[ $format ], $stamp['size'] );
 				}
 
@@ -867,8 +1000,8 @@ class MB_AVIF_WebP_Optimizer {
 			}
 			foreach ( array( 'webp', 'avif' ) as $format ) {
 				if ( ! empty( $entry[ $format ] ) ) {
-					$target = $path . '.' . $format;
-					if ( ! $this->has_fresh_variant( $path, $target )
+					$target = $this->variant_location( $path, $format, $state['owned'][ $file ][ $format ] ?? array() );
+					if ( ! $target || ! $this->has_fresh_variant( $path, $target )
 						|| ( $server && ( $entry['variant_digests'][ $format ] ?? '' ) !== $this->file_digest( $target ) )
 					) {
 						$this->enqueue_attachment( $id, $server, array(), $state['revision'] );
@@ -1241,8 +1374,6 @@ class MB_AVIF_WebP_Optimizer {
 			return $html;
 		}
 
-		$index = $this->get_variant_index( $metadata, $attachment_id );
-
 		// Senza srcset l'unico candidato è il src, che può essere un taglio e non
 		// l'originale: va verificato con lo stesso indice, non con le chiavi dell'originale.
 		$has_srcset = is_string( $srcset ) && '' !== $srcset;
@@ -1265,6 +1396,10 @@ class MB_AVIF_WebP_Optimizer {
 			return $html;
 		}
 
+		$index     = $this->get_variant_index( $metadata, $attachment_id );
+		$base      = trailingslashit( wp_get_upload_dir()['basedir'] );
+		$available = array();
+
 		// Tutto o niente per formato: un <source> con solo alcune larghezze costringe il
 		// browser a scegliere tra quelle, scaricando un taglio piccolo e sgranato su
 		// desktop o uno enorme su mobile. null = formato escluso per questa immagine.
@@ -1275,20 +1410,29 @@ class MB_AVIF_WebP_Optimizer {
 
 		foreach ( $candidates as $candidate ) {
 			$basename = $this->get_local_basename( $candidate['url'], $dir_url, $attachment_id );
+			$entry    = null === $basename ? array() : ( $index[ $basename ] ?? array() );
 
 			foreach ( $sources as $format => $urls ) {
-				if ( null === $urls ) {
-					continue;
-				}
-
-				if ( null === $basename || empty( $index[ $basename ][ $format ] ) ) {
+				$record = $entry['variants'][ $format ] ?? array();
+				$url    = $this->variant_location( $candidate['url'], $format, $record );
+				if ( ! $url ) {
 					$sources[ $format ] = null;
 					continue;
 				}
 
-				$descriptor = '' !== $candidate['descriptor'] ? ' ' . $candidate['descriptor'] : '';
+				$file = $entry['file'];
+				$path = $this->variant_location( $base . $file, $format, $record );
+				$available[ $path ] ??= $this->variant_file_available( $path );
+				if ( ! $available[ $path ] ) {
+					$this->missing_variants[ get_current_blog_id() ][ $attachment_id ][ $file ][ $format ] = true;
+					$sources[ $format ] = null;
+					continue;
+				}
 
-				$sources[ $format ][] = $candidate['url'] . '.' . $format . $descriptor;
+				if ( null !== $urls ) {
+					$descriptor = '' !== $candidate['descriptor'] ? ' ' . $candidate['descriptor'] : '';
+					$sources[ $format ][] = $url . $descriptor;
+				}
 			}
 		}
 
@@ -1310,54 +1454,21 @@ class MB_AVIF_WebP_Optimizer {
 		return '<picture>' . $source_tags . $html . '</picture>';
 	}
 
-	/**
-	 * Indexes the attachment files by basename with the variants registered for each.
-	 *
-	 * Una chiave conta solo se nomina la variante del file accanto a cui si trova: dopo
-	 * una modifica dall'editor immagini il file cambia nome, e le chiavi rimaste del file
-	 * precedente vengono ignorate invece di generare URL in 404.
-	 *
-	 * @param array $metadata Attachment metadata.
-	 * @return array Basename => array( 'avif' => bool, 'webp' => bool ). First occurrence wins.
-	 */
+	/** Only expose files for which this attachment has a publication record. */
 	private function get_variant_index( $metadata, $attachment_id ) {
 		$state = $this->get_state( $attachment_id );
-		if ( $state ) {
-			$index = array();
-			foreach ( $this->get_source_files( $metadata ) as $file ) {
-				$index[ wp_basename( $file ) ] = $state['files'][ $file ] ?? array();
-			}
-			return $index;
-		}
-
-		// During the upgrade scan, previously published variant keys remain readable.
-
-		$entries = array( array( $metadata['file'], $metadata ) );
-
-		if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
-			foreach ( $metadata['sizes'] as $size_data ) {
-				if ( is_array( $size_data ) && ! empty( $size_data['file'] ) ) {
-					$entries[] = array( $size_data['file'], $size_data );
+		$index = array();
+		foreach ( $this->get_source_files( $metadata ) as $file ) {
+			$variants = array();
+			foreach ( $state['owned'][ $file ] ?? array() as $format => $record ) {
+				if ( ! empty( $state['files'][ $file ][ $format ] ) ) {
+					$variants[ $format ] = $record;
 				}
 			}
-		}
-
-		$index = array();
-
-		foreach ( $entries as $entry ) {
-			list( $file, $data ) = $entry;
-
-			$basename = wp_basename( $file );
-			if ( isset( $index[ $basename ] ) ) {
-				continue;
+			if ( $variants ) {
+				$index[ wp_basename( $file ) ] = array( 'file' => $file, 'variants' => $variants );
 			}
-
-			$index[ $basename ] = array(
-				'avif' => isset( $data['avif_file'] ) && $data['avif_file'] === $file . '.avif',
-				'webp' => isset( $data['webp_file'] ) && $data['webp_file'] === $file . '.webp',
-			);
 		}
-
 		return $index;
 	}
 
@@ -1485,94 +1596,15 @@ class MB_AVIF_WebP_Optimizer {
 						'deleted'  => true,
 					)
 				);
+				foreach ( $state['owned'] ?? array() as $file => $records ) {
+					$this->delete_owned_variants( $file, $records );
+				}
 				if ( $temp && $this->is_inside_uploads( $temp ) && is_file( $temp ) ) {
 					wp_delete_file( $temp );
 				}
 			} finally {
 				$this->release_lock( $lock );
 			}
-		}
-
-		// Use original attachment metadata (to get sizes) and path
-		$metadata      = wp_get_attachment_metadata( $attachment_id );
-		$original_file = get_attached_file( $attachment_id );
-
-		if ( ! $original_file ) {
-			return;
-		}
-
-		$this->delete_file_variants( $original_file );
-
-		$base_dir = dirname( $original_file );
-		$base_dir = rtrim( $base_dir, '/\\' ) . '/';
-
-		if ( ! empty( $metadata['sizes'] ) ) {
-			foreach ( $metadata['sizes'] as $size ) {
-				if ( ! empty( $size['file'] ) ) {
-					$size_file = $base_dir . $size['file'];
-					$this->delete_file_variants( $size_file );
-				}
-			}
-		}
-
-		// I ritagli sostituiti dall'editor immagini di WordPress (crop, rotazione) vivono
-		// qui, non in $metadata['sizes']: senza questo passaggio le loro varianti
-		// restavano su disco anche dopo la cancellazione dell'allegato.
-		$backup_sizes = get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true );
-
-		if ( is_array( $backup_sizes ) ) {
-			foreach ( $backup_sizes as $size ) {
-				if ( ! empty( $size['file'] ) ) {
-					$this->delete_file_variants( $base_dir . $size['file'] );
-				}
-			}
-		}
-	}
-
-	/**
-	 * Removes variants whose source file no longer exists.
-	 *
-	 * Chiamata prima di riaccodare la generazione, quando wp_generate_attachment_metadata
-	 * scatta su un allegato già esistente: rigenerando i ritagli con dimensioni diverse, o
-	 * modificando l'immagine dall'editor di WordPress, i vecchi file vengono sostituiti e
-	 * le loro varianti diventano invisibili sia al frontend che a cleanup_variants_on_delete().
-	 *
-	 * Il file sorgente mancante è l'unico segnale non ambiguo di orfano: una variante
-	 * accanto a un originale che non esiste più è spazzatura per definizione.
-	 *
-	 * @param int   $attachment_id Attachment ID.
-	 * @param array $new_metadata  The freshly generated metadata.
-	 * @return void
-	 */
-	private function cleanup_orphaned_variants( $attachment_id, $new_metadata ) {
-		$stored = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
-
-		// Nessun metadato precedente: è un primo upload, non c'è nulla da ripulire.
-		if ( ! is_array( $stored ) || empty( $stored['file'] ) ) {
-			return;
-		}
-
-		$uploads = wp_upload_dir();
-		if ( ! empty( $uploads['error'] ) ) {
-			return;
-		}
-
-		$basedir = rtrim( $uploads['basedir'], '/\\' ) . '/';
-
-		$current  = array_values( $this->get_source_files( $new_metadata ) );
-		$previous = array_diff( $this->get_source_files( $stored ), $current );
-
-		foreach ( $previous as $old_file ) {
-			$old_file = $basedir . $old_file;
-
-			// Il sorgente esiste ancora: qualcosa potrebbe ancora puntarci, non tocchiamo
-			// le sue varianti. Cancelliamo solo quando l'originale è davvero sparito.
-			if ( file_exists( $old_file ) ) {
-				continue;
-			}
-
-			// delete_file_variants() applica già la protezione contro il path traversal.
-			$this->delete_file_variants( $old_file );
 		}
 	}
 
@@ -1617,28 +1649,100 @@ class MB_AVIF_WebP_Optimizer {
 		return 0 === strpos( $file_dir, $base_dir );
 	}
 
-	/**
-	 * Unlinks WebP and AVIF variants for a single filepath.
-	 *
-	 * @param string $filepath The absolute filepath.
-	 * @return void
-	 */
-	private function delete_file_variants( $filepath ) {
-		// Protezione contro Path Traversal: verifichiamo rigorosamente che il file da
-		// eliminare si trovi nella directory di upload di WordPress.
-		if ( ! $this->is_inside_uploads( $filepath ) ) {
-			return;
+	/** Resolve the same recorded destination for a filesystem path or a validated public URL. */
+	private function variant_location( $source, $format, $record ) {
+		if ( ! in_array( $format, array( 'webp', 'avif' ), true ) || ! isset( $record['token'], $record['digest'] ) ) {
+			return null;
+		}
+		if ( '' === $record['token'] ) {
+			return $source . '.' . $format;
+		}
+		if ( ! wp_is_uuid( $record['token'], 4 ) ) {
+			return null;
+		}
+		$dir = dirname( $source );
+		return ( '.' === $dir ? '' : trailingslashit( $dir ) ) . 'firepunch-' . $record['token'] . '.' . $format;
+	}
+
+	/** Check the local variant without reading or hashing its contents. */
+	private function variant_file_available( $path ) {
+		$stamp = $this->source_stamp( $path );
+		return ! empty( $stamp['size'] ) && is_readable( $path );
+	}
+
+	/** WordPress can register an existing file, including one previously created by FirePunch. */
+	private function is_attachment_file( $path ) {
+		global $wpdb;
+		$relative = _wp_relative_upload_path( $path );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read current claims, including trashed media, before touching a public file.
+		$claimed = $wpdb->get_var( $wpdb->prepare( "SELECT 1 FROM $wpdb->postmeta WHERE meta_key = '_wp_attached_file' AND meta_value IN (%s, %s) LIMIT 1", $relative, $path ) );
+		return null !== $claimed || '' !== $wpdb->last_error;
+	}
+
+	/** An old filename or byte count alone does not establish ownership. */
+	private function owned_variant_path( $file, $format, $record ) {
+		$source = trailingslashit( wp_get_upload_dir()['basedir'] ) . $file;
+		$target = $this->variant_location( $source, $format, $record );
+		if ( ! $target || ! $this->source_stamp( $target ) || $this->is_attachment_file( $target )
+			|| $record['digest'] !== $this->file_digest( $target ) ) {
+			return null;
+		}
+		return $target;
+	}
+
+	private function delete_owned_variants( $file, $records ) {
+		foreach ( $records as $format => $record ) {
+			$path = $this->owned_variant_path( $file, $format, $record );
+			if ( $path ) {
+				wp_delete_file( $path );
+			}
+		}
+	}
+
+	/** Publish under the state lock. Allocate a different name if another file owns the usual one. */
+	private function publish_variant( $file, $format, $temporary, $owned_path, $record ) {
+		$source = trailingslashit( wp_get_upload_dir()['basedir'] ) . $file;
+		$error  = new WP_Error( 'firepunch_publish', __( 'Could not publish the converted file.', 'firepunch-images-for-acf' ) );
+		$digest = $this->file_digest( $temporary );
+		if ( ! $digest ) {
+			return $error;
 		}
 
-		$webp_file = $filepath . '.webp';
-		$avif_file = $filepath . '.avif';
+		if ( $owned_path ) {
+			$record['digest'] = $digest;
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename, WordPress.PHP.NoSilencedErrors.Discouraged
+			return @rename( $temporary, $owned_path ) ? $record : $error;
+		}
 
-		if ( file_exists( $webp_file ) ) {
-			wp_delete_file( $webp_file );
+		foreach ( array( $record['token'] ?? '', wp_generate_uuid4() ) as $token ) {
+			$record = array( 'token' => $token, 'digest' => $digest );
+			$target = $this->variant_location( $source, $format, $record );
+			if ( ! $target || file_exists( $target ) || is_link( $target ) || $this->is_attachment_file( $target ) ) {
+				continue;
+			}
+
+			// link() atomically installs the finished file only if the destination is free.
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			if ( function_exists( 'link' ) && @link( $temporary, $target ) ) {
+				return $record;
+			}
+
+			// Filesystems without hard links still need an exclusive reservation before rename.
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged
+			$reservation = @fopen( $target, 'xb' );
+			if ( false === $reservation ) {
+				continue;
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+			fclose( $reservation );
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename, WordPress.PHP.NoSilencedErrors.Discouraged
+			if ( @rename( $temporary, $target ) ) {
+				return $record;
+			}
+			wp_delete_file( $target );
+			return $error;
 		}
-		if ( file_exists( $avif_file ) ) {
-			wp_delete_file( $avif_file );
-		}
+		return $error;
 	}
 
 	private function get_settings() {
@@ -2136,7 +2240,7 @@ class MB_AVIF_WebP_Optimizer {
                         ?></code></pre>
                      </li>
                      <li>
-                        <?php esc_html_e( 'To see the converted image in next-gen formats, add .webp or .avif to the end of the URL. For example:', 'firepunch-images-for-acf' ); ?>
+                        <?php esc_html_e( 'Check the selected image URL in the browser’s Network panel. For picture markup, these are typical variant URLs. FirePunch uses a unique filename when the usual name is occupied.', 'firepunch-images-for-acf' ); ?>
                         <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #72aee6; overflow-x: auto; font-family: monospace; direction: ltr;"><code><?php
                            if ( $supports_avif ) {
                               echo "https://example.com/wp-content/uploads/immagine.jpg.avif\n";

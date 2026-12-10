@@ -91,7 +91,9 @@ trait FirePunch_Server_Delivery {
 			return array();
 		}
 		$id       = $ids[0];
-		$entry    = $this->get_state( $id )['files'][ $file ] ?? array();
+		$state    = $this->get_state( $id );
+		$entry    = $state['files'][ $file ] ?? array();
+		$entry['owned'] = $state['owned'][ $file ] ?? array();
 		$metadata = wp_get_attachment_metadata( $id, true );
 		if ( empty( $entry['digest'] ) || empty( $metadata['file'] ) || ! $this->is_convertible_attachment( $id ) ) {
 			return array();
@@ -163,8 +165,8 @@ trait FirePunch_Server_Delivery {
 			if ( ! empty( $entry['digest'] ) && $entry['stamp'] === $this->source_stamp( $path ) ) {
 				if ( $entry['digest'] === $this->stream_digest( $source ) ) {
 					foreach ( $formats as $format ) {
-						$variant = $path . '.' . $format;
-						if ( empty( $entry['variant_digests'][ $format ] ) || ! $this->has_fresh_variant( $path, $variant ) ) {
+						$variant = $this->variant_location( $path, $format, $entry['owned'][ $format ] ?? array() );
+						if ( ! $variant || empty( $entry['variant_digests'][ $format ] ) || ! $this->has_fresh_variant( $path, $variant ) ) {
 							continue;
 						}
 						$candidate = $this->open_server_file( $variant );
@@ -453,6 +455,7 @@ trait FirePunch_Server_Delivery {
 					return new WP_Error( 'firepunch_server_direct', sprintf( /* translators: %s: image format. */ __( 'The direct %s URL returned the wrong status, MIME type or bytes.', 'firepunch-images-for-acf' ), strtoupper( $format ) ) );
 				}
 				$entry[ $format ] = $encoded;
+				$entry['owned'][ $format ] = array( 'token' => '', 'digest' => $direct['digest'] );
 				$entry['variant_digests'][ $format ] = $direct['digest'];
 				$formats[]        = $format;
 			}

@@ -533,6 +533,64 @@ class FirePunchTest extends TestCase {
 		$this->assertNoMissingFiles( $this->get_sources( $html ) );
 	}
 
+	public function test_missing_avif_candidate_falls_back_to_complete_webp_srcset_and_is_repaired(): void {
+		$this->require_avif();
+
+		$id       = $this->create_converted_image();
+		$uploads  = wp_get_upload_dir();
+		$original = wp_get_attachment_image( $id, 'large' );
+		$sources  = $this->get_sources( $original );
+		$this->assertGreaterThanOrEqual( 2, count( $sources['avif'] ) );
+		$missing = str_replace( $uploads['baseurl'], $uploads['basedir'], array_slice( $sources['avif'], 0, 2 ) );
+		foreach ( $missing as $path ) {
+			wp_delete_file( $path );
+		}
+		$state = get_post_meta( $id, '_firepunch', true );
+		$html  = wp_get_attachment_image( $id, 'large' );
+		$this->assertSame( array(), $this->get_sources( $html )['avif'] );
+		$this->assertSame( $sources['webp'], $this->get_sources( $html )['webp'] );
+		$this->assertSame( $state, get_post_meta( $id, '_firepunch', true ) );
+
+		$this->run_shutdown_actions();
+		$this->assertSame( 'queued', get_post_meta( $id, '_firepunch', true )['status'] );
+		$this->assertSame( $sources['webp'], $this->get_sources( wp_get_attachment_image( $id, 'large' ) )['webp'] );
+		$this->plugin->process_attachment_variants( $id );
+		foreach ( $missing as $path ) {
+			$this->assertFileExists( $path );
+		}
+		$this->assertSame( $sources, $this->get_sources( wp_get_attachment_image( $id, 'large' ) ) );
+	}
+
+	public function test_missing_variant_with_an_alternate_name_falls_back_to_original_and_recovers_its_url(): void {
+		$uploads = wp_upload_dir();
+		$source  = $uploads['path'] . '/firepunch-' . uniqid() . '.jpg';
+		$this->write_photo( $source, 9 );
+		$id = $this->create_image_attachment( $source, 'image/jpeg' );
+
+		$other = $source . '.webp';
+		file_put_contents( $other, 'existing file' );
+		try {
+			$this->plugin->process_attachment_variants( $id );
+			$original = '<img src="' . wp_get_attachment_url( $id ) . '" alt="Original">';
+			$sources  = $this->get_sources( $this->plugin->transform_img_to_picture( $original, $id ) );
+			$this->assertCount( 1, $sources['webp'] );
+			$variant = str_replace( $uploads['baseurl'], $uploads['basedir'], $sources['webp'][0] );
+			$this->assertNotSame( $other, $variant );
+			foreach ( array_merge( $sources['webp'], $sources['avif'] ) as $url ) {
+				wp_delete_file( str_replace( $uploads['baseurl'], $uploads['basedir'], $url ) );
+			}
+
+			$this->assertSame( $original, $this->plugin->transform_img_to_picture( $original, $id ) );
+			$this->run_shutdown_actions();
+			$this->plugin->process_attachment_variants( $id );
+			$this->assertFileExists( $variant );
+			$this->assertSame( $sources, $this->get_sources( $this->plugin->transform_img_to_picture( $original, $id ) ) );
+			$this->assertSame( 'existing file', file_get_contents( $other ) );
+		} finally {
+			wp_delete_file( $other );
+		}
+	}
+
 	public function test_format_is_offered_only_when_every_candidate_has_it(): void {
 		$this->add_test_filter( 'firepunch_variant_image_sizes', static fn( $sizes ) => array_intersect( $sizes, array( 'medium' ) ) );
 
@@ -639,6 +697,96 @@ class FirePunchTest extends TestCase {
 		$this->add_test_filter( 'firepunch_variant_url_allowed', '__return_true' );
 
 		$this->assertStringContainsString( '//cdn.example.test/', implode( ' ', $this->get_sources( wp_get_attachment_image( $id, 'large' ) )['webp'] ) );
+	}
+
+	public function test_colliding_attachment_survives_conversion_regeneration_and_deletion(): void {
+		$uploads = wp_upload_dir();
+		$source  = $uploads['path'] . '/firepunch-' . uniqid() . '.jpg';
+		$this->write_photo( $source, 7 );
+		$id = $this->create_image_attachment( $source, 'image/jpeg' );
+
+		$other = $source . '.webp';
+		imagewebp( imagecreatetruecolor( 80, 80 ), $other );
+		$other_id = $this->create_image_attachment( $other, 'image/webp' );
+		$digest   = hash_file( 'sha256', $other );
+
+		for ( $run = 0; $run < 2; ++$run ) {
+			if ( $run ) {
+				wp_update_attachment_metadata( $id, wp_generate_attachment_metadata( $id, $source ) );
+			}
+			$this->plugin->process_attachment_variants( $id );
+			$html = $this->plugin->transform_img_to_picture( '<img src="' . wp_get_attachment_url( $id ) . '">', $id );
+			$urls = $this->get_sources( $html )['webp'];
+			$this->assertCount( 1, $urls );
+			$this->assertNotSame( wp_get_attachment_url( $other_id ), $urls[0] );
+			$variant = str_replace( $uploads['baseurl'], $uploads['basedir'], $urls[0] );
+			$this->assertSame( 1200, getimagesize( $variant )[0] );
+			$this->assertSame( $digest, hash_file( 'sha256', $other ) );
+		}
+
+		wp_delete_attachment( $id, true );
+		$this->assertFileDoesNotExist( $variant );
+		$this->assertSame( $digest, hash_file( 'sha256', get_attached_file( $other_id ) ) );
+	}
+
+	public function test_import_claiming_a_published_variant_invalidates_its_old_url(): void {
+		$id    = $this->create_converted_image();
+		$other = get_attached_file( $id ) . '.webp';
+		imagewebp( imagecreatetruecolor( 80, 80 ), $other );
+		$other_id = $this->create_image_attachment( $other, 'image/webp' );
+		$digest   = hash_file( 'sha256', $other );
+
+		$html = wp_get_attachment_image( $id, 'full' );
+		$this->assertStringNotContainsString( wp_get_attachment_url( $other_id ), $html );
+		$this->plugin->process_attachment_variants( $id );
+		$html = wp_get_attachment_image( $id, 'full' );
+		$this->assertNotEmpty( $this->get_sources( $html )['webp'] );
+		$this->assertStringNotContainsString( wp_get_attachment_url( $other_id ), $html );
+		wp_delete_attachment( $id, true );
+		$this->assertSame( $digest, hash_file( 'sha256', $other ) );
+	}
+
+	public function test_legacy_record_cannot_claim_an_existing_media_file(): void {
+		$id     = $this->create_converted_image();
+		$source = get_attached_file( $id );
+		$state  = get_post_meta( $id, '_firepunch', true );
+		unset( $state['owned'] );
+		$state['hash'] = 'old-plan';
+		update_post_meta( $id, '_firepunch', $state );
+		$other_id = $this->create_image_attachment( $source . '.webp', 'image/webp' );
+		$url      = wp_get_attachment_url( $other_id );
+		$digest   = hash_file( 'sha256', $source . '.webp' );
+		try {
+			$this->assertStringNotContainsString( $url, wp_get_attachment_image( $id, 'full' ) );
+			delete_option( 'firepunch_library_scan' );
+			$this->plugin->process_queue();
+			$html = wp_get_attachment_image( $id, 'full' );
+			$this->assertNotEmpty( $this->get_sources( $html )['webp'] );
+			$this->assertStringNotContainsString( $url, $html );
+			wp_delete_attachment( $id, true );
+			$this->assertSame( $digest, hash_file( 'sha256', $source . '.webp' ) );
+		} finally {
+			// Remove test fixtures intentionally retained because the old state lacks ownership.
+			foreach ( $state['files'] as $file => $entry ) {
+				foreach ( array( 'webp', 'avif' ) as $format ) {
+					wp_delete_file( trailingslashit( wp_get_upload_dir()['basedir'] ) . $file . '.' . $format );
+				}
+			}
+		}
+	}
+
+	public function test_deleting_an_unprocessed_attachment_preserves_unowned_siblings(): void {
+		$source = wp_upload_dir()['path'] . '/firepunch-' . uniqid() . '.jpg';
+		$this->write_photo( $source, 8 );
+		$id = $this->create_image_attachment( $source, 'image/jpeg' );
+		$other = $source . '.avif';
+		file_put_contents( $other, 'existing file' );
+		try {
+			wp_delete_attachment( $id, true );
+			$this->assertFileExists( $other );
+		} finally {
+			wp_delete_file( $other );
+		}
 	}
 
 	public function test_deleting_the_attachment_removes_its_variants(): void {
@@ -748,6 +896,16 @@ class FirePunchTest extends TestCase {
 		}
 
 		return $sources;
+	}
+
+	private function run_shutdown_actions(): void {
+		// WordPress normally drains every output buffer at the end of a request.
+		remove_action( 'shutdown', 'wp_ob_end_flush_all', 1 );
+		try {
+			do_action( 'shutdown' );
+		} finally {
+			add_action( 'shutdown', 'wp_ob_end_flush_all', 1 );
+		}
 	}
 
 	private function count_img_candidates( string $html ): int {

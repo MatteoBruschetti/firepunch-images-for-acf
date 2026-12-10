@@ -4,7 +4,7 @@ Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.4.0
+Stable tag: 2.4.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -21,14 +21,14 @@ This tool is built specifically for web developers working with custom themes an
 https://www.youtube.com/watch?v=oEg8D7W3K1U
 
 1. **Automatic conversion:** FirePunch generates smaller AVIF and WebP variants in the background for eligible uploads and images already in the Media Library.
-2. **Predictable URL Structure:** Converted AVIF and WebP variants are saved directly alongside the original media, making them instantly accessible by simply appending `.avif` or `.webp` to the original image URL. For example: `https://example.com/wp-content/uploads/immagine.jpg.webp` and `https://example.com/wp-content/uploads/immagine.jpg.avif`
+2. **Variant filenames:** FirePunch saves variants alongside the original media, usually as `image.jpg.avif` and `image.jpg.webp`. If a name is occupied, FirePunch publishes its variant under a unique filename and uses that URL in the picture markup.
 3. **Effortless Theme Integration:**  Simply call them inside your custom theme using the standard WordPress function `wp_get_attachment_image()` or the plugin's dedicated helper function `firepunch_img()`.
 4. **Smart HTML5 Fallback:** The plugin automatically rewrites the frontend output into a robust `<picture>` tag. The browser will dynamically load the best possible format based on user compatibility, seamlessly prioritizing **AVIF**, falling back to **WebP**, and using the original **JPG** or **PNG** as the ultimate safety fallback.
 
 ### Key Features:
 * **Asynchronous Background Processing:** A persistent queue runs through WP-Cron and can be woken by Action Scheduler when available. It saves progress after each file, so an interrupted job can resume.
 * **Smart Hybrid Engine:** Tries ImageMagick first for premium encoding and seamlessly falls back to GD when necessary, dynamically boosting memory limits to prevent crashes on large files.
-* **Read-only frontend:** FirePunch renders the picture markup directly from the saved variant records.
+* **Automatic fallback and repair:** FirePunch checks the local files referenced by its picture markup. When a file disappears, it leaves out that format and queues the missing variant for background repair after rendering.
 * **Modern HTML5 Rewriting:** Utilizes the native `WP_HTML_Tag_Processor` (introduced in WP 6.2) to safely rewrite `<img>` tags into multi-source `<picture>` structures.
 * **Automatic content coverage:** Optimizes eligible Media Library images in Gutenberg, the classic editor and ACF WYSIWYG. Preserves links, captions, existing pictures and native lightboxes.
 * **Conversion controls:** Set WebP and AVIF quality, choose intermediate sizes and switch content optimization on or off under **Settings → FirePunch**.
@@ -92,7 +92,7 @@ The plugin needs the attachment ID. With the ACF **Return Format** set to **Imag
 == Frequently Asked Questions ==
 
 = Is the plugin retroactive? Does it optimize existing media library images? =
-Yes. Starting with 2.3, the background worker scans the existing Media Library in batches and reuses valid variants from previous versions. Open **Settings → FirePunch** to see progress or start a fresh scan and retry failed conversions. In the Media Library list, the **FirePunch** column shows each image's status and savings by format.
+Yes. Starting with 2.3, the background worker scans the existing Media Library in batches and reuses verified variants recorded by FirePunch. On upgrade, the worker regenerates variants that have no ownership record. Existing files of uncertain ownership stay on disk, which can increase storage usage during and after the upgrade. Open **Settings → FirePunch** to see progress or start a fresh scan and retry failed conversions. In the Media Library list, the **FirePunch** column shows each image's status and savings by format.
 
 WP-CLI can convert media directly, including on sites where WP-Cron is disabled.
 
@@ -133,6 +133,10 @@ The AVIF and WebP files stay in uploads. Deactivation pauses conversion, preserv
 2. Mirror file variants successfully generated in the background inside the standard WordPress uploads folder.
 
 == Changelog ==
+
+= 2.4.1 =
+* Protects Media Library files when a variant filename is already in use. FirePunch publishes the new variant under a unique name and limits cleanup to verified files it owns.
+* Keeps images visible when a published variant disappears. The picture markup offers available formats and the worker rebuilds the missing files.
 
 = 2.4.0 =
 * Optimizes eligible Media Library images in Gutenberg, the classic editor and ACF WYSIWYG while preserving links, captions, Gallery crops, existing pictures and native lightboxes.
