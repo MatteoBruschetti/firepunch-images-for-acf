@@ -83,7 +83,7 @@ remote_dir=$(printf '%s' "$temp_path" | base64 -w0)
 tar -c -f - smoke.php -C "$work" photo.jpg transparent.png | remote 'tar -xf - -C "$work"'
 remote 'wp_test create'
 printf -- '- FirePunch `%s` attivo. Import JPEG e PNG e creazione della pagina Gutenberg riusciti.\n' \
-	"$EXPECTED_VERSION" >> "$GITHUB_STEP_SUMMARY"
+	"$EXPECTED_VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
 
 deadline=$((SECONDS + 300))
 while true; do
@@ -102,5 +102,5 @@ while true; do
 		"${STAGING_URL%/}/?firepunch-smoke=$token-$SECONDS"
 	sleep 8
 done
-echo '- Coda completata. Entrambi gli allegati hanno varianti AVIF e WebP a dimensione piena.' >> "$GITHUB_STEP_SUMMARY"
+echo '- Coda completata. Entrambi gli allegati hanno varianti AVIF e WebP a dimensione piena.' | tee -a "$GITHUB_STEP_SUMMARY"
 python3 verify-http.py "$STAGING_URL" "$work/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
