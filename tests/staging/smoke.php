@@ -1,0 +1,141 @@
+<?php
+/** WP-CLI commands for the staging smoke test. */
+
+list( $operation, $token, $expected_version, $site_url ) = $args;
+if ( ! preg_match( '/^firepunch-smoke-[0-9a-f]{24}$/D', $token ) || untrailingslashit( home_url() ) !== untrailingslashit( $site_url ) ) {
+	WP_CLI::error( 'The smoke test token or staging home URL did not match.' );
+}
+
+const FIREPUNCH_SMOKE_META = '_firepunch_staging_smoke';
+
+function firepunch_smoke_ids( $type, $token ) {
+	return get_posts(
+		array(
+			'post_type'      => $type,
+			'post_status'    => array( 'inherit', 'publish', 'draft', 'pending', 'private', 'future', 'trash' ),
+			'posts_per_page' => -1,
+			'fields'         => 'ids',
+			'meta_key'       => FIREPUNCH_SMOKE_META,
+			'meta_value'     => $token,
+		)
+	);
+}
+
+if ( 'cleanup' === $operation ) {
+	$failed = array();
+	foreach ( array( 'page', 'attachment' ) as $type ) {
+		foreach ( firepunch_smoke_ids( $type, $token ) as $id ) {
+			if ( wp_delete_post( $id, true ) ) {
+				WP_CLI::log( "Removed test $type $id." );
+			} else {
+				$failed[] = $id;
+			}
+		}
+	}
+	if ( $failed ) {
+		WP_CLI::error( 'Could not remove test IDs ' . implode( ', ', $failed ) );
+	}
+	return;
+}
+
+require_once ABSPATH . 'wp-admin/includes/plugin.php';
+$plugin  = 'firepunch-images-for-acf/firepunch-images-for-acf.php';
+$version = is_plugin_active( $plugin ) ? get_plugin_data( WP_PLUGIN_DIR . '/' . $plugin, false, false )['Version'] : '';
+if ( $expected_version !== $version ) {
+	WP_CLI::error( "Expected FirePunch $expected_version active; found '" . ( $version ?: 'inactive' ) . "'." );
+}
+
+if ( 'create' === $operation ) {
+	require_once ABSPATH . 'wp-admin/includes/file.php';
+	require_once ABSPATH . 'wp-admin/includes/image.php';
+	require_once ABSPATH . 'wp-admin/includes/media.php';
+
+	$blocks = array();
+	foreach ( array( 'photo.jpg' => 'JPEG', 'transparent.png' => 'PNG' ) as $file => $label ) {
+		$title = "$token $label";
+		$id    = media_handle_sideload(
+			array( 'name' => "$token-$file", 'tmp_name' => __DIR__ . '/' . $file ),
+			0,
+			$title,
+			array( 'meta_input' => array( FIREPUNCH_SMOKE_META => $token ) )
+		);
+		if ( is_wp_error( $id ) ) {
+			WP_CLI::error( "$label import: " . $id->get_error_message() );
+		}
+		WP_CLI::log( "Imported $label attachment $id for $token." );
+		$url   = wp_get_attachment_url( $id );
+		$image = sprintf(
+			'<figure class="wp-block-image size-full"><img src="%1$s" srcset="%1$s 640w" alt="%2$s" class="wp-image-%3$d" /></figure>',
+			esc_url( $url ),
+			esc_attr( $title ),
+			$id
+		);
+		$blocks[] = serialize_block(
+			array(
+				'blockName'    => 'core/image',
+				'attrs'        => array( 'id' => $id, 'sizeSlug' => 'full', 'linkDestination' => 'none' ),
+				'innerContent' => array( $image ),
+			)
+		);
+	}
+	$page = wp_insert_post(
+		array(
+			'post_type'    => 'page',
+			'post_status'  => 'publish',
+			'post_name'    => $token,
+			'post_title'   => $token,
+			'post_content' => implode( "\n\n", $blocks ),
+			'meta_input'   => array( FIREPUNCH_SMOKE_META => $token ),
+		),
+		true
+	);
+	if ( is_wp_error( $page ) ) {
+		WP_CLI::error( $page->get_error_message() );
+	}
+	WP_CLI::log( "Created Gutenberg test page $page for $token." );
+	return;
+}
+
+if ( 'status' !== $operation ) {
+	WP_CLI::error( 'Unknown staging smoke test operation.' );
+}
+
+$ids   = firepunch_smoke_ids( 'attachment', $token );
+$pages = firepunch_smoke_ids( 'page', $token );
+if ( 2 !== count( $ids ) || 1 !== count( $pages ) ) {
+	WP_CLI::error( 'Expected exactly two test attachments and one test page.' );
+}
+
+$pending = false;
+$images  = array();
+foreach ( $ids as $id ) {
+	$meta   = wp_get_attachment_metadata( $id );
+	$state  = get_post_meta( $id, '_firepunch', true );
+	$status = $state['status'] ?? 'missing';
+	if ( in_array( $status, array( 'queued', 'processing' ), true ) ) {
+		fwrite( STDERR, "Attachment $id: $status\n" );
+		$pending = true;
+		continue;
+	}
+	$full = $state['files'][ $meta['file'] ?? '' ] ?? array();
+	if ( 'done' !== $status || empty( $full['avif'] ) || empty( $full['webp'] ) ) {
+		WP_CLI::error( "Attachment $id ($status) has no complete AVIF/WebP pair. " . ( $state['error'] ?? '' ) );
+	}
+	$images[] = array(
+		'id'     => $id,
+		'url'    => wp_get_attachment_url( $id ),
+		'mime'   => get_post_mime_type( $id ),
+		'sha256' => hash_file( 'sha256', get_attached_file( $id ) ),
+	);
+}
+if ( $pending ) {
+	WP_CLI::halt( 75 );
+}
+
+echo wp_json_encode(
+	array(
+		'page'   => get_permalink( $pages[0] ),
+		'server' => ! empty( get_option( 'firepunch_server_delivery' )['mode'] ),
+		'images' => $images,
+	)
+);
