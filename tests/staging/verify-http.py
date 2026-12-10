@@ -2,11 +2,12 @@
 
 import hashlib
 import json
+import subprocess
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 def origin(url):
@@ -19,13 +20,39 @@ def require_staging(url, site):
         raise ValueError(f'URL is outside staging: {url}')
 
 
-class StagingRedirect(HTTPRedirectHandler):
-    def __init__(self, site):
-        self.site = site
+def get(site, url, mime, accept=None):
+    # Use the same HTTP client as the staging deploy. Check each redirect before following it.
+    with TemporaryDirectory() as work:
+        body = Path(work) / 'response'
+        for _ in range(6):
+            require_staging(url, site)
+            result = subprocess.run(
+                ['curl', '--silent', '--show-error', '--max-time', '15', '--proto', '=http,https',
+                 '--header', f'Accept: {accept or mime}', '--output', str(body),
+                 '--write-out', '%{json}\n%{header_json}', '--', url],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode:
+                raise ValueError(f'{url} failed with curl exit {result.returncode}: {result.stderr.strip()}')
+            metadata_json, headers_json = result.stdout.split('\n', 1)
+            metadata, headers = json.loads(metadata_json), json.loads(headers_json)
+            status = metadata['response_code']
+            if 300 <= status < 400 and metadata['redirect_url']:
+                url = metadata['redirect_url']
+                continue
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        require_staging(newurl, self.site)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+            content_type = (metadata['content_type'] or '').partition(';')[0].strip().lower()
+            if status != 200 or content_type != mime or not body.stat().st_size:
+                server = ', '.join(headers.get('server', [])) or 'unknown'
+                authentication = ', authentication requested' if 'www-authenticate' in headers else ''
+                raise ValueError(
+                    f'{url} returned HTTP {status} {content_type or "(no Content-Type)"} '
+                    f'(server: {server}{authentication}); expected HTTP 200 {mime} with a body.'
+                )
+            return body.read_bytes()
+        raise ValueError(f'Too many redirects while requesting {url}.')
 
 
 class GutenbergImages(HTMLParser):
@@ -49,21 +76,9 @@ class GutenbergImages(HTMLParser):
 
 
 def verify(site, manifest):
-    client = build_opener(StagingRedirect(site))
-
-    def get(url, mime, accept=None):
-        require_staging(url, site)
-        request = Request(url, headers={'Accept': accept or mime})
-        with client.open(request, timeout=15) as response:
-            actual_type = response.headers.get_content_type()
-            body = response.read()
-            if response.status != 200 or actual_type != mime or not body:
-                raise ValueError(f'{url} returned HTTP {response.status} {actual_type}; expected 200 {mime}.')
-            return body
-
     page = manifest['page']
     markup = GutenbergImages()
-    markup.feed(get(page, 'text/html').decode('utf-8'))
+    markup.feed(get(site, page, 'text/html').decode('utf-8'))
     print(f'- Pagina Gutenberg <{page}> raggiungibile con HTTP 200.', flush=True)
 
     if sorted(image['mime'] for image in manifest['images']) != ['image/jpeg', 'image/png']:
@@ -80,15 +95,15 @@ def verify(site, manifest):
         if sources is None and manifest['server']:
             mode = 'server'
             for mime in ('image/avif', 'image/webp'):
-                get(expected, mime)
+                get(site, expected, mime)
         else:
             for mime in ('image/avif', 'image/webp'):
                 if not sources or not sources.get(mime):
                     raise ValueError(f'Gutenberg image {image_id} has no {mime} source.')
                 for url in sources[mime]:
-                    get(urljoin(page, url), mime)
+                    get(site, urljoin(page, url), mime)
 
-        original = get(expected, image['mime'], accept=image['mime'] + ',image/avif;q=0,image/webp;q=0')
+        original = get(site, expected, image['mime'], accept=image['mime'] + ',image/avif;q=0,image/webp;q=0')
         if hashlib.sha256(original).hexdigest() != image['sha256']:
             raise ValueError(f'Fallback for attachment {image_id} does not match the stored original.')
         print(f'- Allegato `{image_id}` ({image["mime"]}, modalità {mode}). HTTP 200 con AVIF e WebP corretti, fallback identico all’originale.', flush=True)
