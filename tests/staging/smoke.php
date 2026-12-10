@@ -121,11 +121,29 @@ foreach ( $ids as $id ) {
 	if ( 'done' !== $status || empty( $full['avif'] ) || empty( $full['webp'] ) ) {
 		WP_CLI::error( "Attachment $id ($status) has no complete AVIF/WebP pair. " . ( $state['error'] ?? '' ) );
 	}
+	$variants = array();
+	$uploads  = trailingslashit( wp_get_upload_dir()['baseurl'] );
+	foreach ( array( 'avif', 'webp' ) as $format ) {
+		$record = $state['owned'][ $meta['file'] ][ $format ] ?? array();
+		$owner  = $record['token'] ?? null;
+		if ( ! isset( $record['digest'] ) || ( '' !== $owner && ! wp_is_uuid( $owner ?? '', 4 ) ) ) {
+			WP_CLI::error( "Attachment $id is missing the publication record for $format." );
+		}
+		$directory = dirname( $meta['file'] );
+		$basename  = '' === $owner ? wp_basename( $meta['file'] ) . '.' . $format : 'firepunch-' . $owner . '.' . $format;
+		$file      = '.' === $directory ? $basename : trailingslashit( $directory ) . $basename;
+		$variants[ 'image/' . $format ] = array(
+			'url'    => $uploads . implode( '/', array_map( 'rawurlencode', explode( '/', $file ) ) ),
+			'sha256' => $record['digest'],
+		);
+	}
 	$images[] = array(
-		'id'     => $id,
-		'url'    => wp_get_attachment_url( $id ),
-		'mime'   => get_post_mime_type( $id ),
-		'sha256' => hash_file( 'sha256', get_attached_file( $id ) ),
+		'id'       => $id,
+		'alt'      => get_the_title( $id ),
+		'url'      => wp_get_attachment_url( $id ),
+		'mime'     => get_post_mime_type( $id ),
+		'sha256'   => hash_file( 'sha256', get_attached_file( $id ) ),
+		'variants' => $variants,
 	);
 }
 if ( $pending ) {
