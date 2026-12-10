@@ -109,8 +109,10 @@ if [[ -n "$skip_themes" ]]; then
 		curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
 			--max-time 60 --output "$work/twentytwentyfive.zip" https://downloads.wordpress.org/theme/twentytwentyfive.zip
 		remote 'cat > "$work/twentytwentyfive.zip"
-			touch "$work/remove-preview-theme"
-			wp_at_site theme install "$work/twentytwentyfive.zip"' < "$work/twentytwentyfive.zip"
+			if ! wp_at_site theme is-installed twentytwentyfive; then
+				touch "$work/remove-preview-theme"
+				wp_at_site theme install "$work/twentytwentyfive.zip"
+			fi' < "$work/twentytwentyfive.zip"
 	fi
 fi
 remote 'wp_test create'
