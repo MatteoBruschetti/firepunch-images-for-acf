@@ -1,0 +1,172 @@
+name: Deploy FirePunch to staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full SHA of a commit reachable from a branch in this repository
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.package.outputs.sha }}
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - name: Require dispatch from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo '::error::Select main when dispatching the staging workflow.'
+          exit 1
+
+      - name: Checkout main and fetch branch history
+        # actions/checkout v7.0.1.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Package the candidate commit
+        id: package
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.commit_sha }}
+        run: |
+          sha=${CANDIDATE_SHA,,}
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::commit_sha must contain exactly 40 hexadecimal characters.'
+            exit 1
+          fi
+          if [[ $(git cat-file -t "$sha" 2>/dev/null) != commit ]] ||
+             [[ -z $(git for-each-ref --contains "$sha" --count=1 refs/remotes/origin/) ]]; then
+            echo '::error::commit_sha must be reachable from a branch in this repository.'
+            exit 1
+          fi
+
+          slug=firepunch-images-for-acf
+          archive="$RUNNER_TEMP/$slug.zip"
+          git archive --prefix="$slug/" --output="$archive" "$sha" \
+            "$slug.php" includes readme.txt uninstall.php
+          version=$(unzip -p "$archive" "$slug/$slug.php" |
+            sed -nE '1,100s/^[[:space:]*#\/]*Version:[[:space:]]*([^[:space:]]+)[[:space:]]*\r?$/\1/p')
+          if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]; then
+            echo '::error::Could not read the plugin version from the candidate ZIP.'
+            exit 1
+          fi
+          printf 'sha=%s\nversion=%s\n' "$sha" "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the candidate ZIP
+        # actions/upload-artifact v7.0.2.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: staging-plugin
+          path: ${{ runner.temp }}/firepunch-images-for-acf.zip
+          if-no-files-found: error
+
+  deploy:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging
+    concurrency:
+      group: firepunch-staging
+      cancel-in-progress: false
+    steps:
+      - name: Download the candidate ZIP
+        # actions/download-artifact v8.0.2.
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: staging-plugin
+          path: ${{ runner.temp }}/staging-plugin
+
+      - name: Install and verify FirePunch on staging
+        shell: bash
+        env:
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_SSH_KNOWN_HOSTS: ${{ secrets.STAGING_SSH_KNOWN_HOSTS }}
+          STAGING_HOST: ${{ vars.STAGING_HOST }}
+          STAGING_PORT: ${{ vars.STAGING_PORT }}
+          STAGING_SSH_USER: ${{ vars.STAGING_SSH_USER }}
+          STAGING_WP_PATH: ${{ vars.STAGING_WP_PATH }}
+          STAGING_URL: ${{ vars.STAGING_URL }}
+          PLUGIN_SHA: ${{ needs.package.outputs.sha }}
+          PLUGIN_VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          missing=()
+          for name in STAGING_SSH_KEY STAGING_SSH_KNOWN_HOSTS STAGING_HOST STAGING_PORT \
+              STAGING_SSH_USER STAGING_WP_PATH STAGING_URL; do
+            if [[ -z "${!name}" ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing configuration in GitHub environment staging: ${missing[*]}"
+            printf 'Missing staging configuration: `%s`\n' "${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ ! "$STAGING_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$STAGING_PORT < 1 || 10#$STAGING_PORT > 65535 )); then
+            echo '::error::STAGING_PORT must be a port number between 1 and 65535.'
+            exit 1
+          fi
+          if [[ "$STAGING_WP_PATH" != /* || ! "$STAGING_URL" =~ ^https?://[^[:space:]]+$ ]]; then
+            echo '::error::STAGING_WP_PATH must be absolute and STAGING_URL must be an absolute HTTP(S) URL.'
+            exit 1
+          fi
+
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$STAGING_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$STAGING_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          # Base64 keeps paths containing spaces or shell characters intact over SSH.
+          wp_path=$(printf '%s' "$STAGING_WP_PATH" | base64 -w0)
+          site_url=$(printf '%s' "$STAGING_URL" | base64 -w0)
+          remote_script=$(cat <<'REMOTE'
+          set -eu
+          wp_path=$(printf '%s' "$wp_path" | base64 -d)
+          site_url=$(printf '%s' "$site_url" | base64 -d)
+          temp_dir=$(mktemp -d)
+          trap 'rm -rf "$temp_dir"' EXIT
+          archive="$temp_dir/firepunch-images-for-acf.zip"
+          cat > "$archive"
+
+          wp_at_site() {
+            wp --path="$wp_path" --url="$site_url" "$@"
+          }
+          slug=firepunch-images-for-acf
+          wp_at_site --skip-plugins --skip-themes core is-installed
+          wp_at_site --skip-plugins="$slug" plugin install "$archive" --force --activate
+          wp_at_site plugin is-active "$slug"
+          installed_version=$(wp_at_site plugin get "$slug" --field=version)
+          if [ "$installed_version" != "$expected_version" ]; then
+            printf 'Expected FirePunch %s, found %s\n' "$expected_version" "$installed_version" >&2
+            exit 1
+          fi
+          REMOTE
+          )
+          ssh -F /dev/null -T -p "$STAGING_PORT" -l "$STAGING_SSH_USER" \
+            -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -- "$STAGING_HOST" \
+            "wp_path='$wp_path'
+          site_url='$site_url'
+          expected_version='$PLUGIN_VERSION'
+          $remote_script" < "$RUNNER_TEMP/staging-plugin/firepunch-images-for-acf.zip"
+
+          {
+            printf '### FirePunch staging\n\n'
+            printf -- '- Installed SHA `%s`\n- Active plugin version `%s`\n- URL <%s>\n' \
+              "$PLUGIN_SHA" "$PLUGIN_VERSION" "$STAGING_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+          status=$(curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 10 --max-time 30 --proto '=http,https' --proto-redir '=http,https' \
+            --output /dev/null --write-out '%{http_code}' -- "$STAGING_URL")
+          if [[ "$status" != 2[0-9][0-9] ]]; then
+            echo "::error::Staging returned HTTP $status."
+            exit 1
+          fi
+          printf -- '- Site responded with HTTP %s\n' "$status" >> "$GITHUB_STEP_SUMMARY"
