@@ -21,6 +21,8 @@ $firepunch_uninstall_site = static function () {
 		delete_post_meta_by_key( $key );
 	}
 	delete_option( 'firepunch_library_scan' );
+	delete_transient( 'firepunch_library_status' );
+	delete_option( 'firepunch_library_counts_revision' );
 	delete_option( 'firepunch_worker_last_completed' );
 	delete_option( 'firepunch_settings' );
 	$firepunch_server = get_option( 'firepunch_server_delivery', array() );

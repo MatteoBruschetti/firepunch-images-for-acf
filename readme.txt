@@ -4,7 +4,7 @@ Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.5.0
+Stable tag: 2.5.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -133,7 +133,7 @@ If the browser downloaded the original, check the image’s status in **Media �
 = Is the plugin retroactive? Does it optimize existing media library images? =
 Yes. Starting with 2.3, the background worker scans the existing Media Library in batches and reuses verified variants recorded by FirePunch. On upgrade, the worker regenerates variants that have no ownership record. Existing files of uncertain ownership stay on disk, which can increase storage usage during and after the upgrade. Open **Settings → FirePunch → Media Library** to see progress or start a fresh scan and retry failed conversions. In the Media Library list, the **FirePunch** column shows each image's status and savings by format.
 
-Choose **Check library and retry failed images** to check existing variants and retry failures. The tab shows how many images were checked, how many of those still need conversion and how many failed. **View failed images** opens the corresponding Media Library entries. WP-Cron or Action Scheduler can keep the job running after you leave. If the tab takes over because background progress has stalled, keep it open to run the remaining batches.
+The **Media Library** tab shows when FirePunch is waiting for the background worker, checking the library or converting queued images. The progress bar and counts update automatically. Open **Queue diagnostics** to see how long the oldest queued job has been waiting. Once the queue is clear, choose **Check library and retry failed images** to check existing variants and retry failures. **View failed images** opens the corresponding Media Library entries. WP-Cron or Action Scheduler can keep the job running after you leave. If the tab takes over, keep it open to run the remaining batches.
 
 WP-CLI can convert media directly, including on sites where WP-Cron is disabled.
 
@@ -156,7 +156,7 @@ Yes. The same optimization covers Image, Gallery, image-based Cover and Media & 
 The content switch controls HTML rewriting. Standalone theme calls to `firepunch_img()` and `wp_get_attachment_image()` still work. CSS backgrounds and raw URLs can benefit from optional server delivery when they point to eligible local uploads.
 
 = How are settings changes applied? =
-The defaults are WebP quality 82, AVIF quality 60, all intermediate sizes and content optimization enabled. Full-size images are always considered. The `firepunch_variant_quality` and `firepunch_variant_image_sizes` filters take precedence over the saved values. Quality and size changes restart the library scan and use the persistent background queue.
+The defaults are quality 70 for both WebP and AVIF, all intermediate sizes and content optimization enabled. Full-size images are always considered. The `firepunch_variant_quality` and `firepunch_variant_image_sizes` filters take precedence over the saved values. Quality and size changes restart the library scan and use the persistent background queue.
 
 = How are animations and remote uploads handled? =
 FirePunch leaves animated PNG and WebP attachments in their original format. The worker retires previously generated static variants when it next processes the image. WordPress or a theme can still request an independently generated static crop.
@@ -182,6 +182,12 @@ The AVIF and WebP files stay in uploads. Deactivation pauses conversion, preserv
 2. Mirror file variants successfully generated in the background inside the standard WordPress uploads folder.
 
 == Changelog ==
+
+= 2.5.1 =
+* Uses quality 70 by default for both WebP and AVIF. Previously saved quality settings still apply.
+* Shows live progress for automatic and manual library checks, with separate waiting, scanning and conversion states. The retry button returns when the work is complete.
+* Reuses library counts between checks, slows polling when progress is unchanged and loads the age of the oldest queued job on demand.
+* Places System Requirements first in the Server tab, with status icons for Imagick and GD, and adds a flame icon to the attachment variants heading.
 
 = 2.5.0 =
 * Adds Settings, Media Library, Server and Guide tabs. Library checks show live progress, failed images and worker activity.

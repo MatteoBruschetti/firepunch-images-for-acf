@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FirePunch | Instant AVIF & WebP images for Advanced Custom Fields developers
  * Description: Automatic and asynchronous AVIF & WebP image optimization for ACF custom themes.
- * Version:     2.5.0
+ * Version:     2.5.1
  * Author:      Matteo Bruschetti
  * Author URI:  https://matteobruschetti.it
  * License:     GPLv2 or later
@@ -38,7 +38,7 @@ require_once __DIR__ . '/includes/trait-firepunch-server-delivery.php';
 class MB_AVIF_WebP_Optimizer {
 	use FirePunch_Server_Delivery;
 
-	const VERSION         = '2.5.0';
+	const VERSION         = '2.5.1';
 	const STATE_META      = '_firepunch';
 	const SCAN_OPTION     = 'firepunch_library_scan';
 	const SETTINGS_OPTION = 'firepunch_settings';
@@ -56,6 +56,13 @@ class MB_AVIF_WebP_Optimizer {
 	const MAX_ATTEMPTS    = 3;
 	private const MEDIA_HTTP_MAX_BYTES = 8 * MB_IN_BYTES;
 	private const MEDIA_VARIANT_FORMATS = array( 'webp' => 'WebP', 'avif' => 'AVIF' );
+	private const LIBRARY_COUNTS_REVISION = 'firepunch_library_counts_revision';
+	private const DEFAULT_SETTINGS = array(
+		'webp'    => 70,
+		'avif'    => 70,
+		'sizes'   => null,
+		'content' => true,
+	);
 
 	private const HTTP_TEST_SOURCES = array( 'jpg', 'png' );
 	private const HTTP_TEST_FORMATS = array( 'webp', 'avif' );
@@ -88,6 +95,9 @@ class MB_AVIF_WebP_Optimizer {
 		add_action( 'added_post_meta', array( $this, 'handle_attachment_file_claim' ), 10, 4 );
 		add_action( 'updated_post_meta', array( $this, 'handle_attachment_file_claim' ), 10, 4 );
 		add_action( 'delete_attachment', array( $this, 'cleanup_variants_on_delete' ) );
+		add_action( 'add_attachment', array( $this, 'invalidate_library_counts_on_save' ) );
+		add_action( 'attachment_updated', array( $this, 'invalidate_library_counts_on_save' ), 10, 3 );
+		add_action( 'deleted_post', array( $this, 'invalidate_library_counts_on_delete' ), 10, 2 );
 
 		add_filter( 'cron_schedules', array( $this, 'cron_intervals' ) );
 		add_action( 'init', array( $this, 'ensure_worker_schedule' ) );
@@ -99,6 +109,7 @@ class MB_AVIF_WebP_Optimizer {
 		add_action( 'admin_post_firepunch_convert_library', array( $this, 'start_library_conversion' ) );
 		add_action( 'wp_ajax_firepunch_start_library_conversion', array( $this, 'start_library_conversion_ajax' ) );
 		add_action( 'wp_ajax_firepunch_library_progress', array( $this, 'request_library_progress' ) );
+		add_action( 'wp_ajax_firepunch_library_diagnostics', array( $this, 'request_library_diagnostics' ) );
 		add_action( 'wp_ajax_firepunch_run_library_batch', array( $this, 'run_library_batch_ajax' ) );
 		add_action( 'admin_post_firepunch_http_test', array( $this, 'request_http_test' ) );
 		add_action( 'admin_post_firepunch_server_delivery', array( $this, 'request_server_delivery' ) );
@@ -186,11 +197,25 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	private function is_convertible_attachment( $attachment_id ) {
-		$mime = (string) get_post_mime_type( $attachment_id );
-		return 'attachment' === get_post_type( $attachment_id )
-			&& 'inherit' === get_post( $attachment_id )->post_status
-			&& str_starts_with( $mime, 'image/' )
-			&& ! in_array( $mime, array( 'image/gif', 'image/svg+xml' ), true );
+		return $this->is_library_image( get_post( $attachment_id ) );
+	}
+
+	private function is_library_image( $post ) {
+		return $post instanceof WP_Post && 'attachment' === $post->post_type && 'inherit' === $post->post_status
+			&& str_starts_with( $post->post_mime_type, 'image/' )
+			&& ! in_array( $post->post_mime_type, array( 'image/gif', 'image/svg+xml' ), true );
+	}
+
+	public function invalidate_library_counts_on_save( $post_id, $post = null, $previous = null ) {
+		if ( $this->is_library_image( $post ?? get_post( $post_id ) ) !== $this->is_library_image( $previous ) ) {
+			delete_option( self::LIBRARY_COUNTS_REVISION );
+		}
+	}
+
+	public function invalidate_library_counts_on_delete( $post_id, $post ) {
+		if ( $this->is_library_image( $post ) ) {
+			delete_option( self::LIBRARY_COUNTS_REVISION );
+		}
 	}
 
 	/**
@@ -249,6 +274,14 @@ class MB_AVIF_WebP_Optimizer {
 		return is_array( $state ) ? $state : array();
 	}
 
+	private function save_image_state( $attachment_id, $state, $previous ) {
+		$saved = (bool) update_post_meta( $attachment_id, self::STATE_META, $state );
+		if ( $saved && ( $state['status'] ?? '' ) !== ( $previous['status'] ?? '' ) ) {
+			delete_option( self::LIBRARY_COUNTS_REVISION );
+		}
+		return $saved;
+	}
+
 	/**
 	 * Records work before notifying either scheduler. A new revision invalidates
 	 * an encoding started before a replacement or edit.
@@ -288,9 +321,8 @@ class MB_AVIF_WebP_Optimizer {
 			}
 		}
 
-		return (bool) update_post_meta(
+		return $this->save_image_state(
 			$attachment_id,
-			self::STATE_META,
 			array(
 				'status'       => 'queued',
 				'revision'     => wp_generate_uuid4(),
@@ -306,7 +338,8 @@ class MB_AVIF_WebP_Optimizer {
 				'published'    => $previous['published'] ?? array(),
 				'files'        => array(),
 				'attempts'     => 0,
-			)
+			),
+			$previous
 		);
 	}
 
@@ -440,13 +473,14 @@ class MB_AVIF_WebP_Optimizer {
 			}
 
 			// Keep the other published candidates usable while the worker repairs this one.
+			$previous = $state;
 			$state['queued_at'] = in_array( $state['status'] ?? '', array( 'queued', 'processing' ), true )
 				? ( $state['queued_at'] ?? $state['updated'] ?? time() ) : time();
 			$state['status']   = 'queued';
 			$state['revision'] = wp_generate_uuid4();
 			$state['updated']  = time();
 			$state['attempts'] = 0;
-			return (bool) update_post_meta( $id, self::STATE_META, $state );
+			return $this->save_image_state( $id, $state, $previous );
 		} finally {
 			$this->release_lock( $lock );
 		}
@@ -687,7 +721,7 @@ class MB_AVIF_WebP_Optimizer {
 
 			$state['queued_at'] ??= $state['updated'] ?? time();
 			$state['updated'] = time();
-			return update_post_meta( $id, self::STATE_META, $state ) ? $state : false;
+			return $this->save_image_state( $id, $state, $current ) ? $state : false;
 		} finally {
 			$this->release_lock( $lock );
 		}
@@ -1245,7 +1279,7 @@ class MB_AVIF_WebP_Optimizer {
 		try {
 			wp_cache_delete( self::SCAN_OPTION, 'options' );
 			$scan = get_option( self::SCAN_OPTION );
-			if ( empty( $scan['manual'] ) ) {
+			if ( empty( $scan['manual'] ) && empty( $scan['after'] ) && ! $this->query_images( 1, 0, array( 'queued', 'processing' ) )->posts ) {
 				$scan = array( 'after' => 0, 'next' => 0, 'manual' => true, 'started' => time(), 'revision' => wp_generate_uuid4() );
 				if ( ! update_option( self::SCAN_OPTION, $scan, false ) ) {
 					return new WP_Error( 'firepunch_scan_unavailable', __( 'The library check could not be started. Please try again.', 'firepunch-images-for-acf' ) );
@@ -1254,12 +1288,15 @@ class MB_AVIF_WebP_Optimizer {
 		} finally {
 			$this->release_lock( $lock );
 		}
+		if ( empty( $scan['manual'] ) ) {
+			return $this->get_library_status();
+		}
 		$this->wake_worker();
 		$this->schedule_library_batch( 0 );
 		if ( ! ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ) {
 			spawn_cron();
 		}
-		return $this->get_library_progress( $scan );
+		return $this->get_library_status();
 	}
 
 	private function schedule_library_batch( $delay ) {
@@ -1278,11 +1315,21 @@ class MB_AVIF_WebP_Optimizer {
 		}
 
 		$through = empty( $scan['scan_complete'] ) ? (int) $scan['after'] : null;
+		$revision = $this->get_library_counts_revision();
+		$version  = array( $revision, $through );
+		if ( $revision && ( $scan['counts_version'] ?? null ) === $version ) {
+			if ( $background ) {
+				$this->schedule_library_batch( 5 );
+			}
+			return;
+		}
+
 		$total   = (int) $this->query_images( 1, 0, array(), true )->found_posts;
 		$checked = null === $through ? $total : (int) $this->query_images( 1, 0, array(), true, $through )->found_posts;
 		$pending = $checked ? (int) $this->query_images( 1, 0, array( 'queued', 'processing' ), true, $through )->found_posts : 0;
+		$queue   = null === $through ? $pending : (int) $this->query_images( 1, 0, array( 'queued', 'processing' ), true )->found_posts;
 		$failed  = $checked ? (int) $this->query_images( 1, 0, array( 'failed' ), true, $through )->found_posts : 0;
-		$summary = array( 'total' => $total, 'checked' => min( $total, $checked ), 'pending' => $pending, 'failed' => $failed );
+		$summary = array( 'total' => $total, 'checked' => min( $total, $checked ), 'pending' => $pending, 'queue' => $queue, 'failed' => $failed );
 		$complete = null === $through && ! $pending;
 		if ( $complete ) {
 			$summary['rows'] = $this->library_status_counts( $total );
@@ -1307,7 +1354,9 @@ class MB_AVIF_WebP_Optimizer {
 			$scan['progress'] = $summary;
 			if ( $complete ) {
 				$scan['manual'] = false;
-				unset( $scan['scan_complete'] );
+				unset( $scan['scan_complete'], $scan['counts_version'] );
+			} else {
+				$scan['counts_version'] = $version;
 			}
 			update_option( self::SCAN_OPTION, $scan, false );
 		} finally {
@@ -1336,16 +1385,28 @@ class MB_AVIF_WebP_Optimizer {
 
 	public function request_library_progress() {
 		$this->verify_library_ajax();
-		wp_send_json_success( $this->get_library_progress( get_option( self::SCAN_OPTION ) ) );
+		wp_send_json_success( $this->get_library_status() );
+	}
+
+	public function request_library_diagnostics() {
+		$this->verify_library_ajax();
+		$oldest = $this->oldest_queued_job();
+		$age    = match ( $oldest ) {
+			null    => __( 'Queue empty', 'firepunch-images-for-acf' ),
+			0       => __( 'No recorded age', 'firepunch-images-for-acf' ),
+			default => human_time_diff( $oldest ),
+		};
+		wp_send_json_success( array( 'oldest' => $age ) );
 	}
 
 	public function run_library_batch_ajax() {
 		$this->verify_library_ajax();
-		$progress = $this->get_library_progress( get_option( self::SCAN_OPTION ) );
+		$progress = $this->get_library_status();
 		if ( ! empty( $progress['fallback'] ) ) {
 			$this->process_queue_batch( 5, false );
+			$progress = $this->get_library_status();
 		}
-		wp_send_json_success( $this->get_library_progress( get_option( self::SCAN_OPTION ) ) );
+		wp_send_json_success( $progress );
 	}
 
 	private function get_library_progress( $scan ) {
@@ -1355,28 +1416,48 @@ class MB_AVIF_WebP_Optimizer {
 			return null;
 		}
 
-		$total   = $snapshot['total'] ?? 0;
-		$checked = $snapshot['checked'] ?? $total;
-		$pending = $snapshot['pending'] ?? 0;
-		$failed  = $snapshot['failed'] ?? 0;
-		$percent = $active ? min( 99, (int) floor( 100 * max( 0, $checked - $pending ) / max( 1, $total ) ) ) : 100;
-		$grace   = defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ? 0 : 5;
-		$wait    = max( ( $scan['started'] ?? 0 ) + $grace, ( $scan['background_at'] ?? 0 ) + 25 );
-		if ( $active ) {
-			$status = empty( $scan['scan_complete'] )
-				? __( 'Checking the media library…', 'firepunch-images-for-acf' )
-				: __( 'Finishing queued conversions…', 'firepunch-images-for-acf' );
-		} else {
-			$status = $failed
-				? __( 'Library check finished with conversion errors.', 'firepunch-images-for-acf' )
-				: __( 'Library check complete.', 'firepunch-images-for-acf' );
+		$grace = defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ? 0 : 5;
+		$wait  = max( ( $scan['started'] ?? 0 ) + $grace, ( $scan['background_at'] ?? 0 ) + 25 );
+		$phase = 'waiting';
+		if ( ! empty( $scan['scan_complete'] ) ) {
+			$phase = 'converting';
+		} elseif ( ! empty( $scan['after'] ) || isset( $scan['progress'] ) ) {
+			$phase = 'scanning';
 		}
+		return $this->format_library_progress( $snapshot, $active, $phase, $active && time() >= $wait );
+	}
+
+	private function format_library_progress( $snapshot, $active, $phase, $fallback ) {
+		$total     = $snapshot['total'] ?? 0;
+		$checked   = $snapshot['checked'] ?? $total;
+		$pending   = $snapshot['pending'] ?? 0;
+		$failed    = $snapshot['failed'] ?? 0;
+		$processed = max( 0, $checked - $pending );
+		$percent   = $active ? min( 99, (int) floor( 100 * $processed / max( 1, $total ) ) ) : 100;
+		$phase     = $active ? $phase : 'complete';
+		$status    = match ( $phase ) {
+			'waiting'    => __( 'Waiting for the background worker…', 'firepunch-images-for-acf' ),
+			'scanning'   => __( 'Checking the media library…', 'firepunch-images-for-acf' ),
+			'converting' => __( 'Converting queued images…', 'firepunch-images-for-acf' ),
+			default      => $failed
+				? __( 'Library check finished with conversion errors.', 'firepunch-images-for-acf' )
+				: __( 'Library check complete.', 'firepunch-images-for-acf' ),
+		};
 
 		return array(
 			'active'   => $active,
-			'fallback' => $active && time() >= $wait,
+			'fallback' => $fallback,
+			'phase'    => $phase,
 			'percent'  => $percent,
 			'status'   => $status,
+			'processed' => isset( $snapshot['total'] )
+				? sprintf(
+					/* translators: 1: the count of processed images, 2: the total image count. */
+					__( '%1$s of %2$s images processed', 'firepunch-images-for-acf' ),
+					number_format_i18n( $processed ),
+					number_format_i18n( $total )
+				)
+				: __( 'Counting images…', 'firepunch-images-for-acf' ),
 			'checked'  => isset( $snapshot['total'] )
 				? sprintf(
 					/* translators: 1: the count of checked images, 2: the total image count. */
@@ -1386,10 +1467,67 @@ class MB_AVIF_WebP_Optimizer {
 				)
 				: '—',
 			'pending'  => isset( $snapshot['total'] ) ? number_format_i18n( $pending ) : '—',
+			'queue'    => isset( $snapshot['total'] ) ? number_format_i18n( $snapshot['queue'] ?? $pending ) : '—',
 			'failed'   => isset( $snapshot['total'] ) ? number_format_i18n( $failed ) : '—',
 			'has_errors' => $failed > 0,
 			'rows'     => array_map( 'number_format_i18n', $snapshot['rows'] ?? array() ),
 		);
+	}
+
+	private function get_library_counts_revision() {
+		$revision = get_option( self::LIBRARY_COUNTS_REVISION );
+		if ( ! $revision ) {
+			$revision = wp_generate_uuid4();
+			if ( ! add_option( self::LIBRARY_COUNTS_REVISION, $revision, '', false ) ) {
+				$revision = get_option( self::LIBRARY_COUNTS_REVISION );
+			}
+		}
+		return $revision;
+	}
+
+	private function get_library_status() {
+		$scan     = get_option( self::SCAN_OPTION );
+		$last     = (int) get_option( 'firepunch_worker_last_completed' );
+		$last_run = $last ? wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $last ) : __( 'Never recorded', 'firepunch-images-for-acf' );
+		if ( ! empty( $scan['manual'] ) ) {
+			return $this->get_library_progress( $scan ) + array( 'visible' => true, 'last_run' => $last_run );
+		}
+
+		$checking = ( $scan['next'] ?? 0 ) <= time();
+		$after    = (int) ( $scan['after'] ?? 0 );
+		$revision = $this->get_library_counts_revision();
+		$version  = array( $revision, $checking, $after, $scan['revision'] ?? '' );
+		$cached   = get_transient( 'firepunch_library_status' );
+		if ( $revision && ( $cached['version'] ?? null ) === $version ) {
+			$snapshot = $cached['snapshot'];
+		} else {
+			$rows    = $this->library_status_counts();
+			$total   = array_sum( $rows );
+			$queue   = $rows['queued'] + $rows['processing'];
+			$pending = $queue;
+			$checked = $total - $rows['awaiting'];
+			if ( $checking ) {
+				$checked = $after ? (int) $this->query_images( 1, 0, array(), true, $after )->found_posts : 0;
+				$pending = $checked && $pending ? (int) $this->query_images( 1, 0, array( 'queued', 'processing' ), true, $after )->found_posts : 0;
+			}
+			$snapshot = array( 'rows' => $rows, 'total' => $total, 'checked' => min( $total, $checked ), 'pending' => $pending, 'queue' => $queue, 'failed' => $rows['failed'] );
+			// A queue status, library membership or scan position change invalidates the shared counts.
+			if ( $revision ) {
+				set_transient( 'firepunch_library_status', array( 'version' => $version, 'snapshot' => $snapshot ), 5 * MINUTE_IN_SECONDS );
+			}
+		}
+
+		$rows     = $snapshot['rows'];
+		$active   = ( $checking && $snapshot['total'] > 0 ) || $rows['queued'] > 0 || $rows['processing'] > 0;
+		$finished = ! $rows['awaiting'] && ( $snapshot['total'] > 0 || isset( $scan['progress'], $scan['started'] ) || isset( $scan['manual_result'] ) );
+		$fallback = $active && defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON;
+		$phase    = 'waiting';
+		if ( $checking && $after ) {
+			$phase = 'scanning';
+		} elseif ( $rows['processing'] ) {
+			$phase = 'converting';
+		}
+		return $this->format_library_progress( $snapshot, $active, $phase, $fallback ) + array( 'visible' => $active || $finished, 'last_run' => $last_run );
 	}
 
 	public function add_media_column( $columns ) {
@@ -1488,7 +1626,7 @@ class MB_AVIF_WebP_Optimizer {
 	private function media_variant_details( $attachment ) {
 		$snapshot = $this->media_variant_snapshot( $attachment, $this->get_state( $attachment->ID ) );
 		$rows     = $this->media_variant_local_rows( $snapshot, $snapshot['versions'], false );
-		return '<div class="firepunch-media-variants" data-firepunch-attachment="' . esc_attr( (string) $attachment->ID ) . '"><strong>'
+		return '<div class="firepunch-media-variants" data-firepunch-attachment="' . esc_attr( (string) $attachment->ID ) . '"><strong><span aria-hidden="true">🔥</span>'
 			. esc_html__( 'FirePunch variants (full size)', 'firepunch-images-for-acf' )
 				. '</strong><ul class="firepunch-variant-list" aria-live="polite">' . implode( '', array_column( $rows, 'html' ) ) . '</ul>'
 			. '<div role="status"></div></div>';
@@ -1844,6 +1982,9 @@ class MB_AVIF_WebP_Optimizer {
 
 	private function oldest_queued_job() {
 		$ids = $this->query_images( -1, 0, array( 'queued', 'processing' ) )->posts;
+		if ( ! $ids ) {
+			return null;
+		}
 		$oldest = 0;
 		foreach ( array_chunk( $ids, 100 ) as $batch ) {
 			update_meta_cache( 'post', $batch );
@@ -1868,24 +2009,16 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	private function render_library_conversion() {
-		$progress = $this->get_library_progress( get_option( self::SCAN_OPTION ) );
-		$active   = ! empty( $progress['active'] );
-		$rows     = $active ? array() : $this->library_status_counts();
+		$progress = $this->get_library_status();
+		$active   = $progress['active'];
+		$rows     = $progress['rows'];
 		$failed   = admin_url( 'upload.php?mode=list&firepunch_failed=1' );
-		$last   = (int) get_option( 'firepunch_worker_last_completed' );
-		$oldest = $active || ! empty( $rows['queued'] ) || ! empty( $rows['processing'] ) ? $this->oldest_queued_job() : 0;
-		$age    = $oldest ? human_time_diff( $oldest ) : __( 'Queue empty', 'firepunch-images-for-acf' );
-		if ( ! $oldest && ( $active || ! empty( $rows['queued'] ) || ! empty( $rows['processing'] ) ) ) {
-			$age = __( 'No recorded age', 'firepunch-images-for-acf' );
-		}
 		wp_enqueue_script( 'firepunch-library-progress', plugins_url( 'includes/library-progress.js', __FILE__ ), array(), (string) filemtime( __DIR__ . '/includes/library-progress.js' ), true );
 		?>
 		<h2><?php esc_html_e( 'Media library conversion', 'firepunch-images-for-acf' ); ?></h2>
 		<p>
 			<?php esc_html_e( 'Last completed worker run', 'firepunch-images-for-acf' ); ?>
-			<strong><?php echo esc_html( $last ? wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $last ) : __( 'Never recorded', 'firepunch-images-for-acf' ) ); ?></strong><br>
-			<?php esc_html_e( 'Oldest queued job', 'firepunch-images-for-acf' ); ?>
-			<strong><?php echo esc_html( $age ); ?></strong>
+			<strong id="firepunch-library-last-run"><?php echo esc_html( $progress['last_run'] ); ?></strong>
 		</p>
 		<div id="firepunch-library-progress"
 			data-active="<?php echo $active ? '1' : '0'; ?>"
@@ -1894,36 +2027,44 @@ class MB_AVIF_WebP_Optimizer {
 			data-reload-message="<?php esc_attr_e( 'Reload this page to resume progress updates.', 'firepunch-images-for-acf' ); ?>"
 			data-start-message="<?php esc_attr_e( 'Starting the library check…', 'firepunch-images-for-acf' ); ?>"
 			data-start-error="<?php esc_attr_e( 'Could not start the library check. Please try again.', 'firepunch-images-for-acf' ); ?>">
-			<div id="firepunch-library-report" <?php echo $progress ? '' : 'hidden'; ?>>
+			<p id="firepunch-library-status" role="status"><?php echo esc_html( $progress['visible'] ? $progress['status'] : '' ); ?></p>
+			<div id="firepunch-library-report" <?php echo $progress['visible'] ? '' : 'hidden'; ?>>
 				<p>
 					<progress max="100" value="<?php echo esc_attr( $progress['percent'] ?? 0 ); ?>" style="width: min(85%, 30em); height: 1.25em; vertical-align: middle;"
 						aria-label="<?php esc_attr_e( 'Media library progress', 'firepunch-images-for-acf' ); ?>"></progress>
 					<strong data-count="percent" aria-hidden="true"><?php echo esc_html( ( $progress['percent'] ?? 0 ) . '%' ); ?></strong>
 				</p>
-				<ul>
-					<li><?php esc_html_e( 'Images checked', 'firepunch-images-for-acf' ); ?> <strong data-count="checked"><?php echo esc_html( $progress['checked'] ?? '—' ); ?></strong></li>
-					<li><?php esc_html_e( 'Awaiting conversion among checked images', 'firepunch-images-for-acf' ); ?> <strong data-count="pending"><?php echo esc_html( $progress['pending'] ?? '—' ); ?></strong></li>
-					<li><?php esc_html_e( 'Conversion errors', 'firepunch-images-for-acf' ); ?> <strong data-count="failed"><?php echo esc_html( $progress['failed'] ?? '—' ); ?></strong></li>
-				</ul>
+				<p>
+					<strong data-count="processed"><?php echo esc_html( $progress['processed'] ); ?></strong>
+					<span aria-hidden="true">·</span>
+					<?php esc_html_e( 'In queue', 'firepunch-images-for-acf' ); ?> <strong data-count="queue"><?php echo esc_html( $progress['queue'] ); ?></strong>
+					<span aria-hidden="true">·</span>
+					<?php esc_html_e( 'Conversion errors', 'firepunch-images-for-acf' ); ?> <strong data-count="failed"><?php echo esc_html( $progress['failed'] ); ?></strong>
+				</p>
 			</div>
-			<p id="firepunch-library-status" role="status"><?php echo esc_html( $progress['status'] ?? '' ); ?></p>
 			<p id="firepunch-library-fallback" <?php echo empty( $progress['fallback'] ) ? 'hidden' : ''; ?>><?php esc_html_e( 'Keep this tab open while it runs conversion batches. A background runner can continue after you leave.', 'firepunch-images-for-acf' ); ?></p>
 			<p id="firepunch-library-failed" <?php echo empty( $progress['has_errors'] ) ? 'hidden' : ''; ?>><a href="<?php echo esc_url( $failed ); ?>"><?php esc_html_e( 'View failed images', 'firepunch-images-for-acf' ); ?></a></p>
 
-			<details id="firepunch-library-totals" <?php echo $active ? 'hidden' : ''; ?>>
+			<details id="firepunch-library-totals" <?php echo $rows ? '' : 'hidden'; ?>>
 				<summary><?php esc_html_e( 'Library totals', 'firepunch-images-for-acf' ); ?></summary>
 				<ul>
 					<?php foreach ( array( 'queued', 'processing', 'done', 'failed', 'skipped', 'awaiting' ) as $status ) : ?>
-						<li><?php echo esc_html( $this->conversion_status_label( $status ) ); ?> <strong data-total="<?php echo esc_attr( $status ); ?>"><?php echo esc_html( number_format_i18n( $rows[ $status ] ?? 0 ) ); ?></strong></li>
+						<li><?php echo esc_html( $this->conversion_status_label( $status ) ); ?> <strong data-total="<?php echo esc_attr( $status ); ?>"><?php echo esc_html( $rows[ $status ] ?? '—' ); ?></strong></li>
 					<?php endforeach; ?>
 				</ul>
 			</details>
+			<details id="firepunch-queue-diagnostics" hidden
+				data-loading="<?php esc_attr_e( 'Loading…', 'firepunch-images-for-acf' ); ?>"
+				data-error="<?php esc_attr_e( 'Could not load queue diagnostics. Reopen this section to try again.', 'firepunch-images-for-acf' ); ?>">
+				<summary><?php esc_html_e( 'Queue diagnostics', 'firepunch-images-for-acf' ); ?></summary>
+				<p role="status"><?php esc_html_e( 'Oldest queued job', 'firepunch-images-for-acf' ); ?> <strong></strong></p>
+			</details>
 
-			<form action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" method="post">
+			<form action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" method="post" <?php echo $active ? 'hidden' : ''; ?>>
 				<input type="hidden" name="action" value="firepunch_convert_library">
 				<?php wp_nonce_field( 'firepunch_convert_library' ); ?>
 				<p class="submit">
-					<button type="submit" class="button button-secondary" aria-disabled="<?php echo $active ? 'true' : 'false'; ?>">
+					<button type="submit" class="button button-secondary">
 						<?php esc_html_e( 'Check library and retry failed images', 'firepunch-images-for-acf' ); ?>
 					</button>
 				</p>
@@ -2009,10 +2150,6 @@ class MB_AVIF_WebP_Optimizer {
 	 * @return int Quality between 1 and 100.
 	 */
 	private function get_variant_quality( $mime_type, $filepath ) {
-		// AVIF e WebP hanno curve qualità/peso diverse e la scala non è comparabile: 82 è
-		// un buon compromesso per WebP, mentre per AVIF è ben oltre il ginocchio della
-		// curva e produce spesso file più pesanti dell'originale, che
-		// keep_only_if_smaller() finirebbe per scartare.
 		$settings = $this->get_settings();
 		$default  = $settings[ 'image/avif' === $mime_type ? 'avif' : 'webp' ];
 
@@ -2478,14 +2615,14 @@ class MB_AVIF_WebP_Optimizer {
 			try {
 				$state = $this->get_state( $attachment_id, true );
 				$temp  = $state['temporary'] ?? '';
-				update_post_meta(
+				$this->save_image_state(
 					$attachment_id,
-					self::STATE_META,
 					array(
 						'status'   => 'skipped',
 						'revision' => wp_generate_uuid4(),
 						'deleted'  => true,
-					)
+					),
+					$state
 				);
 				foreach ( $state['owned'] ?? array() as $file => $records ) {
 					$this->delete_owned_variants( $file, $records );
@@ -2637,12 +2774,7 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	private function get_settings() {
-		return (array) get_option( self::SETTINGS_OPTION, array() ) + array(
-			'webp'    => 82,
-			'avif'    => 60,
-			'sizes'   => null,
-			'content' => true,
-		);
+		return (array) get_option( self::SETTINGS_OPTION, array() ) + self::DEFAULT_SETTINGS;
 	}
 
 	public function register_settings() {
@@ -2672,7 +2804,7 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	public function schedule_initial_settings( $option, $settings ) {
-		$this->schedule_changed_settings( array( 'webp' => 82, 'avif' => 60, 'sizes' => null ), $settings );
+		$this->schedule_changed_settings( self::DEFAULT_SETTINGS, $settings );
 	}
 
 	public function schedule_changed_settings( $previous, $settings ) {
@@ -2987,8 +3119,8 @@ class MB_AVIF_WebP_Optimizer {
 		$imagick_active = extension_loaded( 'imagick' ) && class_exists( 'Imagick' );
 		$gd_active      = extension_loaded( 'gd' ) && function_exists( 'gd_info' );
 		?>
-		<details class="card" style="max-width: 1080px;">
-			<summary><strong><?php esc_html_e( 'System Requirements', 'firepunch-images-for-acf' ); ?></strong></summary>
+		<div class="card" style="max-width: 1080px;">
+			<h2><?php esc_html_e( 'System Requirements', 'firepunch-images-for-acf' ); ?></h2>
 			<dl>
 				<dt><strong><?php esc_html_e( 'PHP version', 'firepunch-images-for-acf' ); ?></strong></dt>
 				<dd>
@@ -2998,11 +3130,11 @@ class MB_AVIF_WebP_Optimizer {
 					?>
 				</dd>
 				<dt><strong><?php esc_html_e( 'ImageMagick (Imagick)', 'firepunch-images-for-acf' ); ?></strong></dt>
-				<dd><?php echo $imagick_active ? esc_html__( 'Active', 'firepunch-images-for-acf' ) : esc_html__( 'Inactive', 'firepunch-images-for-acf' ); ?></dd>
+				<dd><span aria-hidden="true"><?php echo esc_html( $imagick_active ? '✅' : '❌' ); ?></span> <?php echo $imagick_active ? esc_html__( 'Active', 'firepunch-images-for-acf' ) : esc_html__( 'Inactive', 'firepunch-images-for-acf' ); ?></dd>
 				<dt><strong><?php esc_html_e( 'GD Library', 'firepunch-images-for-acf' ); ?></strong></dt>
-				<dd><?php echo $gd_active ? esc_html__( 'Active', 'firepunch-images-for-acf' ) : esc_html__( 'Inactive', 'firepunch-images-for-acf' ); ?></dd>
+				<dd><span aria-hidden="true"><?php echo esc_html( $gd_active ? '✅' : '❌' ); ?></span> <?php echo $gd_active ? esc_html__( 'Active', 'firepunch-images-for-acf' ) : esc_html__( 'Inactive', 'firepunch-images-for-acf' ); ?></dd>
 			</dl>
-		</details>
+		</div>
 		<?php
 	}
 
@@ -3067,9 +3199,9 @@ class MB_AVIF_WebP_Optimizer {
 	}
 
 	private function render_server_tab() {
+		$this->render_system_requirements();
 		$this->render_server_delivery();
 		$this->render_http_test();
-		$this->render_system_requirements();
 	}
 
 	private function render_guide() {

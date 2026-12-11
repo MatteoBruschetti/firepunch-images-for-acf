@@ -568,6 +568,7 @@ class FirePunchTest extends TestCase {
 		try {
 			$scan = array( 'after' => 0, 'next' => 0, 'manual' => true );
 			$this->assertSame( 0, $progress->invoke( $this->plugin, $scan )['percent'] );
+			$this->assertSame( 'waiting', $progress->invoke( $this->plugin, $scan )['phase'] );
 			$scan['after'] = $first;
 			update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, $scan );
 			$save->invoke( $this->plugin, false );
@@ -577,12 +578,15 @@ class FirePunchTest extends TestCase {
 			$this->assertSame( $queries, get_num_queries() );
 			$this->assertSame( 50, $reading['percent'] );
 			$this->assertSame( '1 of 2', $reading['checked'] );
+			$this->assertSame( 'scanning', $reading['phase'] );
+			$this->assertSame( '1', $reading['queue'] );
 
 			$scan['scan_complete'] = true;
 			update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, $scan );
 			$batch->invoke( $this->plugin, 0 );
 			$waiting = $progress->invoke( $this->plugin, get_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION ) );
 			$this->assertTrue( $waiting['active'] );
+			$this->assertSame( 'converting', $waiting['phase'] );
 			$this->assertSame( 50, $waiting['percent'] );
 			$this->assertSame( '1', $waiting['pending'] );
 
@@ -601,6 +605,85 @@ class FirePunchTest extends TestCase {
 			} else {
 				update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, $previous_scan );
 			}
+		}
+	}
+
+	public function test_background_library_progress_waits_for_conversions_before_allowing_a_retry(): void {
+		$previous_scan = get_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION );
+		$previous_run  = get_option( 'firepunch_worker_last_completed' );
+		$status        = new ReflectionMethod( $this->plugin, 'get_library_status' );
+		$begin         = new ReflectionMethod( $this->plugin, 'begin_library_conversion' );
+		$checkpoint    = new ReflectionMethod( $this->plugin, 'checkpoint' );
+		$oldest        = new ReflectionMethod( $this->plugin, 'oldest_queued_job' );
+		$first         = $this->create_converted_image();
+		$file          = wp_upload_dir()['path'] . '/firepunch-' . uniqid() . '.jpg';
+		$this->write_photo( $file, 45 );
+		$second        = $this->create_image_attachment( $file, 'image/jpeg' );
+
+		try {
+			$scan = array( 'after' => $first, 'next' => 0, 'manual' => false, 'revision' => wp_generate_uuid4() );
+			update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, $scan );
+			$checking = $status->invoke( $this->plugin );
+			$this->assertTrue( $checking['active'] );
+			$this->assertTrue( $checking['visible'] );
+			$this->assertSame( 'scanning', $checking['phase'] );
+			$this->assertSame( 50, $checking['percent'] );
+			$this->assertSame( '1 of 2', $checking['checked'] );
+			$this->assertSame( '1 of 2 images processed', $checking['processed'] );
+			$this->assertSame( '1', $checking['queue'] );
+			$this->assertSame( '1', $checking['rows']['queued'] );
+			$this->assertSame( '1', $checking['rows']['done'] );
+
+			$scan['after'] = 0;
+			$scan['next']  = time() + DAY_IN_SECONDS;
+			update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, $scan );
+			$waiting = $begin->invoke( $this->plugin );
+			$this->assertSame( $scan, get_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION ) );
+			$this->assertTrue( $waiting['active'] );
+			$this->assertSame( 'waiting', $waiting['phase'] );
+			$this->assertSame( 50, $waiting['percent'] );
+			$this->assertSame( '2 of 2', $waiting['checked'] );
+			$this->assertSame( '1', $waiting['pending'] );
+
+			$state = get_post_meta( $second, MB_AVIF_WebP_Optimizer::STATE_META, true );
+			$this->assertSame( $state['queued_at'], $oldest->invoke( $this->plugin ) );
+			$state['status'] = 'processing';
+			$checkpoint->invoke( $this->plugin, $second, $state );
+			$this->assertSame( 'converting', $status->invoke( $this->plugin )['phase'] );
+
+			$this->plugin->process_queue();
+			$completed = $status->invoke( $this->plugin );
+			$this->assertFalse( $completed['active'] );
+			$this->assertSame( 'complete', $completed['phase'] );
+			$this->assertSame( 100, $completed['percent'] );
+			$this->assertSame( '0', $completed['rows']['queued'] );
+			$this->assertSame( '2', $completed['rows']['done'] );
+			$this->assertNull( $oldest->invoke( $this->plugin ) );
+
+			update_option( 'firepunch_worker_last_completed', time() - MINUTE_IN_SECONDS );
+			$this->plugin->process_queue();
+			$queries = get_num_queries();
+			$this->assertSame( $completed['rows'], $status->invoke( $this->plugin )['rows'] );
+			$this->assertSame( $queries, get_num_queries(), 'An empty worker run should reuse the cached library counts.' );
+
+			$added = wp_insert_attachment( array( 'post_title' => 'Awaiting scan', 'post_mime_type' => 'image/jpeg', 'post_status' => 'inherit' ) );
+			$this->attachments[] = $added;
+			$this->assertSame( '1', $status->invoke( $this->plugin )['rows']['awaiting'] );
+			wp_delete_attachment( $added, true );
+			$this->assertSame( '0', $status->invoke( $this->plugin )['rows']['awaiting'] );
+		} finally {
+			if ( false === $previous_scan ) {
+				delete_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION );
+			} else {
+				update_option( MB_AVIF_WebP_Optimizer::SCAN_OPTION, $previous_scan );
+			}
+			if ( false === $previous_run ) {
+				delete_option( 'firepunch_worker_last_completed' );
+			} else {
+				update_option( 'firepunch_worker_last_completed', $previous_run );
+			}
+			delete_transient( 'firepunch_library_status' );
+			delete_option( 'firepunch_library_counts_revision' );
 		}
 	}
 
@@ -720,7 +803,7 @@ class FirePunchTest extends TestCase {
 		$file = get_attached_file( $id );
 
 		$this->assertFileExists( $file . '.webp' );
-		$this->assertSame( $this->reference_size( $file, 'webp', 82 ), filesize( $file . '.webp' ), 'WebP non generato a qualità 82.' );
+		$this->assertSame( $this->reference_size( $file, 'webp', 70 ), filesize( $file . '.webp' ), 'WebP non generato a qualità 70.' );
 	}
 
 	public function test_avif_variant_uses_plugin_quality(): void {
@@ -730,7 +813,7 @@ class FirePunchTest extends TestCase {
 		$file = get_attached_file( $id );
 
 		$this->assertFileExists( $file . '.avif' );
-		$this->assertSame( $this->reference_size( $file, 'avif', 60 ), filesize( $file . '.avif' ), 'AVIF non generato a qualità 60.' );
+		$this->assertSame( $this->reference_size( $file, 'avif', 70 ), filesize( $file . '.avif' ), 'AVIF non generato a qualità 70.' );
 	}
 
 	public function test_imagick_webp_falls_back_to_gd_for_avif(): void {
@@ -767,7 +850,7 @@ class FirePunchTest extends TestCase {
 		$this->assertContains( $file, $editor::$webp_files );
 		$this->assertSame( 'image/webp', wp_get_image_mime( $file . '.webp' ) );
 		$this->assertSame( 'image/avif', wp_get_image_mime( $file . '.avif' ) );
-		$this->assertSame( $this->reference_size( $file, 'avif', 60 ), filesize( $file . '.avif' ) );
+		$this->assertSame( $this->reference_size( $file, 'avif', 70 ), filesize( $file . '.avif' ) );
 	}
 
 	public function test_quality_filter_is_applied(): void {
