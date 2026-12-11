@@ -42,6 +42,12 @@ switch ( $mode ) {
 		echo wp_parse_url( wp_get_attachment_image_url( $id, $args[3] ), PHP_URL_PATH );
 		return;
 
+	case 'smallest':
+		$path  = wp_get_attachment_metadata( $id )['file'];
+		$entry = get_post_meta( $id, '_firepunch', true )['files'][ $path ];
+		echo $entry['webp'] > 0 && $entry['webp'] < $entry['avif'] ? 'webp' : 'avif';
+		return;
+
 	case 'digest':
 		echo hash_file( 'sha256', get_attached_file( $id ) );
 		return;

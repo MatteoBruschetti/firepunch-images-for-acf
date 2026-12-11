@@ -39,6 +39,7 @@ services:
     volumes:
       - wordpress:/var/www/html
       - ../../firepunch-images-for-acf.php:/opt/firepunch/plugin/firepunch-images-for-acf.php:ro
+      - ../../assets:/opt/firepunch/plugin/assets:ro
       - ../../includes:/opt/firepunch/plugin/includes:ro
       - ../../readme.txt:/opt/firepunch/plugin/readme.txt:ro
       - ../../uninstall.php:/opt/firepunch/plugin/uninstall.php:ro
@@ -78,6 +79,7 @@ services:
     volumes:
       - wordpress:/var/www/html
       - ../../firepunch-images-for-acf.php:/opt/firepunch/plugin/firepunch-images-for-acf.php:ro
+      - ../../assets:/opt/firepunch/plugin/assets:ro
       - ../../includes:/opt/firepunch/plugin/includes:ro
 
   cron:

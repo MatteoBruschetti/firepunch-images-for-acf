@@ -78,8 +78,11 @@ wp firepunch convert --ids="$id" || true
 wait_for_index
 full=$(control wordpress path "$id" full)
 thumb=$(control wordpress path "$id" thumbnail)
-request "$apache" "$full" 'image/avif,image/webp' avif
+smallest=$(control wordpress smallest "$id")
+request "$apache" "$full" 'image/avif,image/webp' "$smallest"
 request "$apache" "$full" 'image/avif;q=0,image/webp' webp
+request "$apache" "$full" 'image/webp;q=0.5,image/avif' avif
+request "$apache" "$full" 'image/avif;q=0.5,image/webp' webp
 request "$apache" "$full" 'image/avif;q=0,image/webp;q=0' jpeg
 control wordpress off
 test "$(control wordpress rules_hash)" = "$rules_before"
@@ -91,10 +94,10 @@ control nginx snippet | sed 's@unix:/run/php/php-fpm.sock@php-fpm:9000@' \
 reload_nginx
 control nginx:81 nginx
 for origin in "$nginx" "$cache"; do
-	request "$origin" "$full" 'image/avif,image/webp' avif
+	request "$origin" "$full" 'image/avif,image/webp' "$smallest"
 	request "$origin" "$full" 'image/avif;q=0,image/webp' webp
 	request "$origin" "$full" 'image/jpeg' jpeg
-	request "$origin" "$full" 'image/avif,image/webp' avif
+	request "$origin" "$full" 'image/avif,image/webp' "$smallest"
 done
 
 request "$cache" "$thumb" 'image/webp' webp
@@ -110,7 +113,8 @@ request "$cache" "$full" 'image/avif,image/webp' jpeg
 test "$(shasum -a 256 "$work/body" | cut -d ' ' -f 1)" = "$expected"
 wp firepunch convert --ids="$id" || true
 wait_for_index
-request "$cache" "$full" 'image/avif,image/webp' avif
+smallest=$(control wordpress smallest "$id")
+request "$cache" "$full" 'image/avif,image/webp' "$smallest"
 
 if control nginx:82 nginx > "$work/failed"; then
 	echo 'An unsafe cache was accepted.' >&2

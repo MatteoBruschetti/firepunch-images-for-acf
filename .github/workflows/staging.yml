@@ -51,8 +51,12 @@ jobs:
 
           slug=firepunch-images-for-acf
           archive="$RUNNER_TEMP/$slug.zip"
+          files=("$slug.php" includes readme.txt uninstall.php)
+          if git cat-file -e "$sha:assets"; then
+            files+=(assets)
+          fi
           git archive --prefix="$slug/" --output="$archive" "$sha" \
-            "$slug.php" includes readme.txt uninstall.php
+            "${files[@]}"
           version=$(unzip -p "$archive" "$slug/$slug.php" |
             sed -nE '1,100s/^[[:space:]*#\/]*Version:[[:space:]]*([^[:space:]]+)[[:space:]]*\r?$/\1/p')
           if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]; then

@@ -11,7 +11,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 trait FirePunch_Server_Delivery {
 
-	private function server_formats( $accept, $original = '' ) {
+	private function server_formats( $accept, $original = '', $bytes = array() ) {
 		$weights = array_fill_keys( array( 'image/avif', 'image/webp', $original, 'image/*', '*/*' ), null );
 		foreach ( explode( ',', $accept ) as $item ) {
 			$parts = array_map( 'trim', explode( ';', strtolower( $item ) ) );
@@ -31,7 +31,11 @@ trait FirePunch_Server_Delivery {
 		}
 		$minimum = $weights[ $original ] ?? $weights['image/*'] ?? $weights['*/*'] ?? 0;
 		$formats = array( 'avif' => $weights['image/avif'], 'webp' => $weights['image/webp'] );
-		arsort( $formats, SORT_NUMERIC );
+		uksort(
+			$formats,
+			static fn( $a, $b ) => ( (float) $formats[ $b ] <=> (float) $formats[ $a ] )
+				?: ( ( ( $bytes[ $a ] ?? 0 ) ?: PHP_INT_MAX ) <=> ( ( $bytes[ $b ] ?? 0 ) ?: PHP_INT_MAX ) )
+		);
 		return array_keys( array_filter( $formats, static fn( $weight ) => $weight > 0 && $weight >= $minimum ) );
 	}
 
@@ -95,11 +99,10 @@ trait FirePunch_Server_Delivery {
 		$entry    = $state['files'][ $file ] ?? array();
 		$entry['owned'] = $state['owned'][ $file ] ?? array();
 		$metadata = wp_get_attachment_metadata( $id, true );
-		if ( empty( $entry['digest'] ) || empty( $metadata['file'] ) || ! $this->is_convertible_attachment( $id ) ) {
+		if ( empty( $entry['digest'] ) || empty( $metadata['file'] ) || ! $this->is_convertible_attachment( $id ) || $this->is_animated_attachment( $id ) ) {
 			return array();
 		}
-		$plan = $this->conversion_plan( $id, $metadata, $uploads );
-		return isset( $plan[ $file ] ) ? $entry : array();
+		return in_array( $file, $this->selected_source_files( $id, $metadata ), true ) ? $entry : array();
 	}
 
 	private function server_image_path( $uri, $uploads ) {
@@ -118,6 +121,9 @@ trait FirePunch_Server_Delivery {
 	private function server_covers_urls( $src, $candidates ) {
 		$uploads = wp_get_upload_dir();
 		$origin  = wp_parse_url( $uploads['baseurl'] );
+		if ( ! $this->uploads_use_site_host( $uploads['baseurl'] ) ) {
+			return false;
+		}
 		foreach ( array_merge( array( $src ), array_column( $candidates, 'url' ) ) as $url ) {
 			$parts = wp_parse_url( $url );
 			if ( ! $parts || isset( $parts['user'] ) || isset( $parts['pass'] )
@@ -159,29 +165,33 @@ trait FirePunch_Server_Delivery {
 			exit;
 		}
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only the parsed q-values and fixed MIME tokens are used.
-		$formats = $this->server_formats( wp_unslash( $_SERVER['HTTP_ACCEPT'] ?? '' ), $mime );
+		$accept  = wp_unslash( $_SERVER['HTTP_ACCEPT'] ?? '' );
+		$formats = $this->server_formats( $accept, $mime );
 		if ( $formats ) {
 			$entry = $this->server_entry( $file, $uploads );
 			if ( ! empty( $entry['digest'] ) && $entry['stamp'] === $this->source_stamp( $path ) ) {
-				if ( $entry['digest'] === $this->stream_digest( $source ) ) {
-					foreach ( $formats as $format ) {
-						$variant = $this->variant_location( $path, $format, $entry['owned'][ $format ] ?? array() );
-						if ( ! $variant || empty( $entry['variant_digests'][ $format ] ) || ! $this->has_fresh_variant( $path, $variant ) ) {
-							continue;
-						}
-						$candidate = $this->open_server_file( $variant );
-						if ( ! $candidate ) {
-							continue;
-						}
-						if ( $entry['variant_digests'][ $format ] !== $this->stream_digest( $candidate ) ) {
-							fclose( $candidate );
-							continue;
-						}
-						fclose( $source );
-						$source = $candidate;
-						$mime   = 'image/' . $format;
+				foreach ( $this->server_formats( $accept, $mime, $entry ) as $format ) {
+					$variant = $this->variant_location( $path, $format, $entry['owned'][ $format ] ?? array() );
+					if ( ! $variant || empty( $entry['variant_digests'][ $format ] ) || ! $this->has_fresh_variant( $path, $variant ) ) {
+						continue;
+					}
+					$candidate = $this->open_server_file( $variant );
+					if ( ! $candidate ) {
+						continue;
+					}
+					if ( $entry['variant_digests'][ $format ] !== $this->stream_digest( $candidate ) ) {
+						fclose( $candidate );
+						continue;
+					}
+					// The source only needs hashing when a verified variant can be served.
+					if ( $entry['digest'] !== $this->stream_digest( $source ) ) {
+						fclose( $candidate );
 						break;
 					}
+					fclose( $source );
+					$source = $candidate;
+					$mime   = 'image/' . $format;
+					break;
 				}
 			}
 		}
@@ -380,7 +390,7 @@ trait FirePunch_Server_Delivery {
 			wp_die( esc_html__( 'Select a server mode.', 'firepunch-images-for-acf' ), '', array( 'response' => 400 ) );
 		}
 		$this->configure_server_delivery( $mode );
-		wp_safe_redirect( admin_url( 'options-general.php?page=firepunch-images-for-acf' ) );
+		wp_safe_redirect( $this->settings_page_url( 'server' ) );
 		exit;
 	}
 
@@ -447,7 +457,7 @@ trait FirePunch_Server_Delivery {
 				if ( ! is_int( $encoded ) || $encoded <= 0 ) {
 					return new WP_Error( 'firepunch_server_encode', sprintf( /* translators: %s: image format. */ __( 'The %s fixture could not be encoded.', 'firepunch-images-for-acf' ), strtoupper( $format ) ) );
 				}
-				$direct = $this->fetch_http_fixture( $url . '.' . $format, $mime );
+				$direct = $this->fetch_image_response( $url . '.' . $format, $mime );
 				if ( is_wp_error( $direct ) ) {
 					return $direct;
 				}
@@ -468,7 +478,7 @@ trait FirePunch_Server_Delivery {
 				if ( microtime( true ) >= $deadline ) {
 					return new WP_Error( 'firepunch_server_timeout', __( 'The server delivery checks exceeded the time limit.', 'firepunch-images-for-acf' ) );
 				}
-				$http = $this->fetch_http_fixture( $url, $accept );
+				$http = $this->fetch_image_response( $url, $accept );
 				if ( is_wp_error( $http ) ) {
 					return $http;
 				}
@@ -488,16 +498,17 @@ trait FirePunch_Server_Delivery {
 			};
 
 			$modern = 'image/avif,image/webp,image/png';
+			$smallest = $this->server_formats( $modern, 'image/png', $entry )[0];
 			$checks = array(
 				array( 'image/png', 'png', __( 'original fallback', 'firepunch-images-for-acf' ) ),
-				array( $modern, $formats[0], __( 'modern format', 'firepunch-images-for-acf' ) ),
+				array( $modern, $smallest, __( 'modern format', 'firepunch-images-for-acf' ) ),
 				array( 'image/avif;q=0,image/webp;q=0,image/*', 'png', __( 'zero quality', 'firepunch-images-for-acf' ) ),
 			);
 			foreach ( $formats as $format ) {
 				$other    = 'avif' === $format ? 'webp' : 'avif';
 				$checks[] = array( "image/$other;q=0,image/$format;q=0.9", $format, strtoupper( $format ) );
 			}
-			$checks[] = array( $modern, $formats[0], __( 'repeated modern format', 'firepunch-images-for-acf' ) );
+			$checks[] = array( $modern, $smallest, __( 'repeated modern format', 'firepunch-images-for-acf' ) );
 			foreach ( $checks as $test ) {
 				$result = $check( ...$test );
 				if ( is_wp_error( $result ) ) {
