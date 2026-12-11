@@ -557,6 +557,8 @@ class MB_AVIF_WebP_Optimizer {
 			return false;
 		}
 
+		// WP_Filesystem reads the whole file. Read only the headers and seek past chunk payloads.
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fread
 		try {
 			$signature = fread( $handle, 8 );
 			if ( "RIFF" === substr( $signature, 0, 4 ) ) {
@@ -587,6 +589,7 @@ class MB_AVIF_WebP_Optimizer {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the native handle.
 			fclose( $handle );
 		}
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_fread
 	}
 
 	/** Returns the full-size path and the intermediate paths selected for conversion. */
@@ -976,6 +979,7 @@ class MB_AVIF_WebP_Optimizer {
 			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Squiz.PHP.DiscouragedFunctions.Discouraged -- Reset the available time for this encode on hosts that permit it.
 			@set_time_limit( max( $time_limit, self::RUN_SECONDS + 5 ) );
 		}
+		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Use the site's registered WordPress editors in their configured order.
 		$editors = apply_filters( 'wp_image_editors', array( 'WP_Image_Editor_Imagick', 'WP_Image_Editor_GD' ) );
 		$args    = array( 'path' => $source, 'mime_type' => $input, 'output_mime_type' => $mime );
 		$result  = 0;
@@ -1452,12 +1456,13 @@ class MB_AVIF_WebP_Optimizer {
 		$snapshot = $this->media_variant_snapshot( $attachment, $state );
 		$versions = array();
 		foreach ( self::MEDIA_VARIANT_FORMATS as $format => $label ) {
-			$version = is_array( $_POST['versions'] ?? null ) ? ( $_POST['versions'][ $format ] ?? null ) : null;
-			if ( is_string( $version ) && preg_match( '/^[a-f0-9]{64}$/D', $version ) ) {
+			$version = isset( $_POST['versions'][ $format ] ) && is_string( $_POST['versions'][ $format ] )
+				? sanitize_text_field( wp_unslash( $_POST['versions'][ $format ] ) ) : '';
+			if ( preg_match( '/^[a-f0-9]{64}$/D', $version ) ) {
 				$versions[ $format ] = $version;
 			}
 		}
-		if ( 'public' === ( $_POST['stage'] ?? '' ) ) {
+		if ( 'public' === sanitize_key( wp_unslash( $_POST['stage'] ?? '' ) ) ) {
 			$matched = array_intersect_assoc( $snapshot['versions'], $versions );
 			$rows    = $this->media_variant_public_rows( $attachment, $snapshot, $matched );
 			if ( $rows ) {
@@ -1757,7 +1762,7 @@ class MB_AVIF_WebP_Optimizer {
 			return;
 		}
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- This read-only flag filters the list of attachments.
-		if ( '1' !== ( $_GET['firepunch_failed'] ?? '' ) ) {
+		if ( '1' !== sanitize_key( wp_unslash( $_GET['firepunch_failed'] ?? '' ) ) ) {
 			return;
 		}
 
