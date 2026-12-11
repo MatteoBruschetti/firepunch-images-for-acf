@@ -2,7 +2,7 @@
 /**
  * Plugin Name: FirePunch | Instant AVIF & WebP images for Advanced Custom Fields developers
  * Description: Automatic and asynchronous AVIF & WebP image optimization for ACF custom themes.
- * Version:     2.4.1
+ * Version:     2.4.2
  * Author:      Matteo Bruschetti
  * Author URI:  https://matteobruschetti.it
  * License:     GPLv2 or later
@@ -38,7 +38,7 @@ require_once __DIR__ . '/includes/trait-firepunch-server-delivery.php';
 class MB_AVIF_WebP_Optimizer {
 	use FirePunch_Server_Delivery;
 
-	const VERSION         = '2.4.1';
+	const VERSION         = '2.4.2';
 	const STATE_META      = '_firepunch';
 	const SCAN_OPTION     = 'firepunch_library_scan';
 	const SETTINGS_OPTION = 'firepunch_settings';

@@ -4,7 +4,7 @@ Tags: acf, webp, avif, images, performance
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.4.1
+Stable tag: 2.4.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -12,9 +12,37 @@ Automatic AVIF and WebP optimization for WordPress content, ACF fields and custo
 
 == Description ==
 
-**FirePunch** is a lightweight, 100% free plugin designed to optimize image management in WordPress by automatically converting them into next-generation **AVIF** and **WebP** formats.
+**FirePunch** creates **AVIF** and **WebP** versions of eligible Media Library images in the background, including images uploaded before installation. It keeps your originals and saves a new variant only when it is smaller than its source.
 
-This tool is built specifically for web developers working with custom themes and image fields (such as **ACF - Advanced Custom Fields** or **Gutenberg blocks**).
+FirePunch automatically optimizes eligible images in Gutenberg blocks, classic editor content and Advanced Custom Fields (ACF) WYSIWYG fields. In custom themes, pass the attachment ID to the WordPress function `wp_get_attachment_image()` or to FirePunch’s dedicated helper, `firepunch_img()`. ACF is optional.
+
+= Display an ACF image in your theme =
+
+Set the ACF Image field’s **Return Format** to **Image ID**. Paste either example into your theme template where the image should appear, and replace `hero_image` with your field name.
+
+**Using WordPress:** FirePunch automatically optimizes the output of `wp_get_attachment_image()` when variants are available.
+
+    <?php
+    $image_id = get_field( 'hero_image' );
+    if ( $image_id ) {
+        echo wp_get_attachment_image( $image_id, 'large' );
+    }
+    ?>
+
+**Using FirePunch:** This example uses `firepunch_img()` while FirePunch is active and falls back to WordPress if you deactivate the plugin.
+
+    <?php
+    $image_id = get_field( 'hero_image' );
+    if ( $image_id ) {
+        if ( function_exists( 'firepunch_img' ) ) {
+            echo firepunch_img( $image_id, 'large' );
+        } else {
+            echo wp_get_attachment_image( $image_id, 'large' );
+        }
+    }
+    ?>
+
+If your field returns an **Image Array**, use `$image_id = get_field( 'hero_image' )['ID'] ?? 0;` in either example.
 
 ### How does it work?
 
@@ -38,8 +66,12 @@ https://www.youtube.com/watch?v=oEg8D7W3K1U
 
 == Installation ==
 
-1. Upload the plugin folder to the `/wp-content/plugins/` directory.
-2. Activate the plugin through the 'Plugins' menu in WordPress.
+1. In your WordPress dashboard, go to **Plugins → Add New Plugin**, search for **FirePunch**, then click **Install Now** and **Activate**.
+2. Open **Settings → FirePunch** and click **Run HTTP self-test** to check which formats your server can generate and serve.
+3. FirePunch processes new uploads and existing Media Library images in the background. Reload **Settings → FirePunch** to see how many images are queued, processing or converted.
+4. To check a specific image, open **Media → Library** and switch to list view. The **FirePunch** column shows its conversion status and the size savings for each available format.
+
+For manual installation, upload the `firepunch-images-for-acf` folder to `/wp-content/plugins/`, activate FirePunch from the **Plugins** screen, then follow steps 2–4.
 
 == Developer Guide (Custom Themes & ACF) ==
 
@@ -91,6 +123,11 @@ The plugin needs the attachment ID. With the ACF **Return Format** set to **Imag
 
 == Frequently Asked Questions ==
 
+= Why do I still see a JPG or PNG? =
+By default, FirePunch keeps the original `<img>` inside `<picture>` as a fallback. You can see `<img src="photo.jpg">` in the page even when the browser displays an AVIF or WebP. To see which format it downloaded, open your browser’s **Network** panel, reload the page, select the image request and check the response’s `Content-Type`. With optional server delivery enabled, a request for `photo.jpg` can return `image/avif` or `image/webp` at that same URL.
+
+If the browser downloaded the original, check the image’s status in **Media → Library** (list view). Conversion may still be queued. FirePunch keeps a variant only when the server can encode it and the result is smaller than the source. For responsive images, FirePunch offers a format only when every width in the image’s `srcset` has that variant. For example, if the small AVIF is missing but every width has a WebP, the browser can still use WebP.
+
 = Is the plugin retroactive? Does it optimize existing media library images? =
 Yes. Starting with 2.3, the background worker scans the existing Media Library in batches and reuses verified variants recorded by FirePunch. On upgrade, the worker regenerates variants that have no ownership record. Existing files of uncertain ownership stay on disk, which can increase storage usage during and after the upgrade. Open **Settings → FirePunch** to see progress or start a fresh scan and retry failed conversions. In the Media Library list, the **FirePunch** column shows each image's status and savings by format.
 
@@ -133,6 +170,9 @@ The AVIF and WebP files stay in uploads. Deactivation pauses conversion, preserv
 2. Mirror file variants successfully generated in the background inside the standard WordPress uploads folder.
 
 == Changelog ==
+
+= 2.4.2 =
+* Adds installation steps and two ACF template examples. Explains how to check which image format the browser downloaded and corrects the 2.2.5 release notes.
 
 = 2.4.1 =
 * Protects Media Library files when a variant filename is already in use. FirePunch publishes the new variant under a unique name and limits cleanup to verified files it owns.
@@ -179,18 +219,18 @@ Developer notes:
 Behavior changes worth knowing before you update:
 
 * GIF images are no longer converted. Imagick and GD write only the first frame into WebP and AVIF, so inside the picture tag the browser preferred a still image over the animated original and the animation was lost. The plugin has always documented JPG and PNG as its scope, and now the code matches the documentation.
-* AVIF variants are generated at quality 60 instead of 82. The AVIF and JPEG quality scales are not comparable, and 82 sat well past the point where extra bytes stop buying visible quality. Expect noticeably lighter AVIF files. Use the new `firepunch_variant_quality` filter to change it.
+* Introduced the `firepunch_variant_quality` filter and set the intended AVIF quality to 60. WordPress still used quality 82 for AVIF and 86 for WebP during conversion in 2.2.5. Starting with 2.2.6, new conversions use the configured quality.
 * A generated variant is now kept only when it is genuinely lighter than the source image. On small PNGs, logos, icons and tiny crops a next-gen variant can end up larger than the original, and the browser would still have chosen it, downloading more bytes than doing nothing at all. Such variants are now discarded. This applies to newly generated files only: variants already sitting in your uploads folder are left untouched.
 * The picture tag is no longer injected in the WordPress admin, in REST API responses or in RSS feeds. It is only useful while the theme renders the page, and elsewhere it could break code that expects a single img tag.
 
 Fixes:
 
 * Fixed a race condition that could permanently stop a newly uploaded image from ever receiving a picture tag. If a visitor loaded the image while the background conversion was still running, the frontend could write "no variants available" over the values the background job had just saved, and the result was never checked again.
-* Variants left behind by regenerating thumbnails, or by editing an image from the WordPress editor (crop, rotate), are now removed instead of staying in the uploads folder forever, invisible to both the frontend and the media library.
+* Regenerating thumbnails now removes variants for obsolete sizes. Version 2.2.6 extended cleanup and conversion to images cropped, rotated, scaled or restored in the WordPress image editor.
 * Variants belonging to image edits stored in the attachment backup sizes are now deleted together with the attachment.
 * The metadata filter can no longer stay detached when a conversion fails. With Action Scheduler, which processes a whole batch in a single request, one failure used to disable the picture tag for every remaining image in that batch.
 * The uploads directory containment check is now case insensitive on Windows, where a mismatched drive or folder case could silently disable the entire plugin.
-* Uploads that are not images (archives, audio, video) no longer queue a background job that had nothing to do. PDF previews are still processed.
+* FirePunch skips background conversion for archives, audio and video uploads. PDF previews were also excluded from conversion in 2.2.5.
 * Conversions interrupted by a PHP timeout are now picked up and finished. On shared hosting a background run could be killed halfway through a large image, leaving some sizes without variants and nothing to restart them. The plugin now marks a run as started, and an hourly check re-queues anything that never reached the end, resuming from where it stopped. After three incomplete attempts an image is left alone instead of being retried forever. The scheduled check is removed when you deactivate the plugin.
 * Fixed the markup of the settings page: three section headings were closed with the wrong tag, and the verification steps list sat inside a paragraph, which made the browser drop its intended styling.
 * Fixed the spacing of background jobs during bulk uploads. The queue spaces conversions ten seconds apart, but the value tracking the queue position expired after one hour, so any queue longer than an hour lost its place and every following job piled onto the same moment: exactly the burst the spacing exists to prevent. The queue position now lives as long as the queue itself, and the queue can no longer be pushed more than six hours into the future, so the last images of a large import are not left waiting for days.
