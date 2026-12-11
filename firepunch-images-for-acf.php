@@ -1688,14 +1688,15 @@ class MB_AVIF_WebP_Optimizer {
 		if ( $bytes >= self::MEDIA_HTTP_MAX_BYTES ) {
 			return array( 'public_size_limit', 0, 0 );
 		}
-		if ( ! $this->server_enabled() || ! in_array( $source_mime, array( 'image/jpeg', 'image/png' ), true ) ) {
-			$url = $this->variant_location( $url, $format, $record );
-		}
-		if ( ! $url ) {
-			return array( 'public_unknown_url', 0, 0 );
-		}
 		if ( empty( $record['digest'] ) ) {
 			return array( 'public_missing_digest', 0, 0 );
+		}
+		if ( ! $this->server_enabled() || ! in_array( $source_mime, array( 'image/jpeg', 'image/png' ), true ) || ! $this->server_covers_urls( $url, array() ) ) {
+			$url = $this->variant_location( $url, $format, $record );
+			if ( ! $url ) {
+				return array( 'public_unknown_url', 0, 0 );
+			}
+			$url = add_query_arg( 'fpv', $record['digest'], $url );
 		}
 		$mime = 'image/' . $format;
 		$http = $this->fetch_image_response( $url, $mime, $bytes + 1 );

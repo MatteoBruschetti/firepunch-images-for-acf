@@ -426,7 +426,8 @@ class FirePunchTest extends TestCase {
 		$variant = $source . '.webp';
 		$url     = wp_get_attachment_url( $id );
 		$status  = 404;
-		$files   = array( $url => file_get_contents( $source ), $url . '.webp' => file_get_contents( $variant ) );
+		$variant_url = add_query_arg( 'fpv', hash_file( 'sha256', $variant ), $url . '.webp' );
+		$files   = array( $url => file_get_contents( $source ), $variant_url => file_get_contents( $variant ) );
 		$requests = array();
 		$public   = new ReflectionMethod( $this->plugin, 'media_variant_public_rows' );
 
