@@ -1896,7 +1896,7 @@ class MB_AVIF_WebP_Optimizer {
 			data-start-error="<?php esc_attr_e( 'Could not start the library check. Please try again.', 'firepunch-images-for-acf' ); ?>">
 			<div id="firepunch-library-report" <?php echo $progress ? '' : 'hidden'; ?>>
 				<p>
-					<progress max="100" value="<?php echo esc_attr( $progress['percent'] ?? 0 ); ?>" style="width: min(85%, 30em); height: 1.25em; vertical-align: middle;"
+					<progress max="100" value="<?php echo esc_attr( $progress['percent'] ?? 0 ); ?>"
 						aria-label="<?php esc_attr_e( 'Media library progress', 'firepunch-images-for-acf' ); ?>"></progress>
 					<strong data-count="percent" aria-hidden="true"><?php echo esc_html( ( $progress['percent'] ?? 0 ) . '%' ); ?></strong>
 				</p>
@@ -1923,7 +1923,7 @@ class MB_AVIF_WebP_Optimizer {
 				<input type="hidden" name="action" value="firepunch_convert_library">
 				<?php wp_nonce_field( 'firepunch_convert_library' ); ?>
 				<p class="submit">
-					<button type="submit" class="button button-secondary" aria-disabled="<?php echo $active ? 'true' : 'false'; ?>">
+					<button type="submit" class="button button-primary" aria-disabled="<?php echo $active ? 'true' : 'false'; ?>">
 						<?php esc_html_e( 'Check library and retry failed images', 'firepunch-images-for-acf' ); ?>
 					</button>
 				</p>
@@ -2709,7 +2709,7 @@ class MB_AVIF_WebP_Optimizer {
 	private function render_settings() {
 		$settings = $this->get_settings();
 		?>
-		<div class="card" style="max-width: 1080px;">
+		<div class="firepunch-card">
 			<h2><?php esc_html_e( 'Conversion settings', 'firepunch-images-for-acf' ); ?></h2>
 			<?php settings_errors( self::SETTINGS_OPTION ); ?>
 			<form method="post" action="<?php echo esc_url( admin_url( 'options.php' ) ); ?>">
@@ -2724,7 +2724,7 @@ class MB_AVIF_WebP_Optimizer {
 					<p><label><input type="checkbox" name="firepunch_settings[all_sizes]" value="1" <?php checked( null === $settings['sizes'] ); ?>>
 						<?php esc_html_e( 'All registered sizes, including new ones', 'firepunch-images-for-acf' ); ?></label></p>
 					<?php foreach ( get_intermediate_image_sizes() as $size ) : ?>
-						<label style="display:inline-block;margin-right:1em;">
+						<label>
 							<input type="checkbox" name="firepunch_settings[sizes][]" value="<?php echo esc_attr( $size ); ?>"
 								<?php checked( in_array( $size, (array) $settings['sizes'], true ) ); ?>>
 							<?php echo esc_html( $size ); ?>
@@ -2887,13 +2887,13 @@ class MB_AVIF_WebP_Optimizer {
 		$results   = $report['results'] ?? array();
 		$tested_at = $report['tested_at'] ?? 0;
 		?>
-		<div class="card" style="max-width: 1080px;">
+		<div class="firepunch-card">
 			<h2 id="firepunch-http-self-test"><?php esc_html_e( 'Image conversion and HTTP delivery', 'firepunch-images-for-acf' ); ?></h2>
 			<p><?php esc_html_e( 'Test sample JPG and PNG images with your current conversion settings and public uploads URL.', 'firepunch-images-for-acf' ); ?></p>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 				<input type="hidden" name="action" value="firepunch_http_test">
 				<?php wp_nonce_field( 'firepunch_http_test' ); ?>
-				<?php submit_button( __( 'Run HTTP self-test', 'firepunch-images-for-acf' ), 'secondary', 'submit', false ); ?>
+				<?php submit_button( __( 'Run HTTP self-test', 'firepunch-images-for-acf' ), 'primary' ); ?>
 			</form>
 			<?php if ( $tested_at ) : ?>
 				<p>
@@ -2901,7 +2901,7 @@ class MB_AVIF_WebP_Optimizer {
 					<time datetime="<?php echo esc_attr( wp_date( DATE_W3C, $tested_at ) ); ?>"><?php echo esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $tested_at ) ); ?></time>
 				</p>
 			<?php endif; ?>
-			<div role="region" aria-labelledby="firepunch-http-self-test" tabindex="0" style="overflow-x: auto; margin-top: 16px;">
+			<div role="region" aria-labelledby="firepunch-http-self-test" tabindex="0" class="firepunch-results">
 			<table class="widefat striped">
 				<thead><tr>
 					<th scope="col"><?php esc_html_e( 'Conversion', 'firepunch-images-for-acf' ); ?></th>
@@ -2987,7 +2987,7 @@ class MB_AVIF_WebP_Optimizer {
 		$imagick_active = extension_loaded( 'imagick' ) && class_exists( 'Imagick' );
 		$gd_active      = extension_loaded( 'gd' ) && function_exists( 'gd_info' );
 		?>
-		<details class="card" style="max-width: 1080px;">
+		<details class="firepunch-card">
 			<summary><strong><?php esc_html_e( 'System Requirements', 'firepunch-images-for-acf' ); ?></strong></summary>
 			<dl>
 				<dt><strong><?php esc_html_e( 'PHP version', 'firepunch-images-for-acf' ); ?></strong></dt>
@@ -3010,13 +3010,18 @@ class MB_AVIF_WebP_Optimizer {
 	 * Add the plugin settings page under the Settings menu.
 	 */
 	public function add_diagnostic_page() {
-		add_options_page(
+		$hook = add_options_page(
 			__( 'FirePunch', 'firepunch-images-for-acf' ),
 			__( 'FirePunch', 'firepunch-images-for-acf' ),
 			'manage_options',
 			'firepunch-images-for-acf',
 			array( $this, 'render_diagnostic_page' )
 		);
+		add_action( 'load-' . $hook, array( $this, 'enqueue_settings_styles' ) );
+	}
+
+	public function enqueue_settings_styles() {
+		wp_enqueue_style( 'firepunch-settings', plugins_url( 'assets/settings.css', __FILE__ ), array(), (string) filemtime( __DIR__ . '/assets/settings.css' ) );
 	}
 
 	/**
@@ -3037,7 +3042,7 @@ class MB_AVIF_WebP_Optimizer {
 		$tab        = isset( $_GET['tab'] ) && is_string( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : '';
 		$active_tab = isset( $tabs[ $tab ] ) ? $tab : 'settings';
 		?>
-		<div class="wrap">
+		<div class="wrap firepunch-settings">
 			<h1><?php esc_html_e( 'FirePunch', 'firepunch-images-for-acf' ); ?></h1>
 			<nav class="nav-tab-wrapper" aria-label="<?php esc_attr_e( 'FirePunch settings', 'firepunch-images-for-acf' ); ?>">
 				<?php foreach ( $tabs as $tab => $label ) : ?>
@@ -3049,7 +3054,11 @@ class MB_AVIF_WebP_Optimizer {
 			<?php
 			switch ( $active_tab ) {
 				case 'library':
-					$this->render_library_conversion();
+					?>
+					<div class="firepunch-card">
+						<?php $this->render_library_conversion(); ?>
+					</div>
+					<?php
 					break;
 				case 'server':
 					$this->render_server_tab();
@@ -3074,20 +3083,20 @@ class MB_AVIF_WebP_Optimizer {
 
 	private function render_guide() {
 		?>
-            <div class="card" style="max-width: 1080px; margin-top: 24px; border-radius: 16px;">
-               <h2 class="title" style="margin-top: 6px; margin-bottom: 8px;"><?php esc_html_e( '👀 How to manually verify generated files', 'firepunch-images-for-acf' ); ?></h2>
-               <div style="margin-top: 0px; margin-bottom: 16px; color: #646970;">
+            <div class="firepunch-card">
+               <h2><?php esc_html_e( 'How to manually verify generated files', 'firepunch-images-for-acf' ); ?></h2>
+               <div>
                   <ol>
                      <li>
                         <?php esc_html_e( 'Upload an image in the media library.', 'firepunch-images-for-acf' ); ?>
                      </li>
                      <li>
                         <?php esc_html_e( 'To see the image, paste its URL into a new browser tab. For example:', 'firepunch-images-for-acf' ); ?>
-                        <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #72aee6; overflow-x: auto; font-family: monospace; direction: ltr;"><code>https://example.com/wp-content/uploads/immagine.jpg</code></pre>
+                        <pre><code>https://example.com/wp-content/uploads/immagine.jpg</code></pre>
                      </li>
                      <li>
                         <?php esc_html_e( 'Check the selected image URL in the browser’s Network panel. For picture markup, these are typical variant URLs. FirePunch uses a unique filename when the usual name is occupied.', 'firepunch-images-for-acf' ); ?>
-                        <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #72aee6; overflow-x: auto; font-family: monospace; direction: ltr;"><code>https://example.com/wp-content/uploads/immagine.jpg.avif
+                        <pre><code>https://example.com/wp-content/uploads/immagine.jpg.avif
 https://example.com/wp-content/uploads/immagine.jpg.webp</code></pre>
                      </li>
                   </ol>
@@ -3095,9 +3104,9 @@ https://example.com/wp-content/uploads/immagine.jpg.webp</code></pre>
 			   </div>
 
 
-            <div class="card" style="max-width: 1080px; margin-top: 24px; border-radius: 16px;">
-               <h2 class="title" style="margin-top: 6px; margin-bottom: 8px;"><?php esc_html_e( '🧑‍💻 How to use in ACF based WP custom theme development', 'firepunch-images-for-acf' ); ?></h2>
-               <p style="margin-top: 0px; margin-bottom: 16px; color: #646970;">
+            <div class="firepunch-card">
+               <h2><?php esc_html_e( 'How to use in ACF based WP custom theme development', 'firepunch-images-for-acf' ); ?></h2>
+               <p>
                   <?php echo wp_kses_post( __( 'The plugin provides a global function <code>firepunch_img()</code> designed to integrate, inside a <code>&lt;picture&gt;</code> HTML tag, the next-gen format images (with fallbacks to standard formats) from an ACF image field.', 'firepunch-images-for-acf' ) ); ?>
                </p>
 
@@ -3106,23 +3115,22 @@ https://example.com/wp-content/uploads/immagine.jpg.webp</code></pre>
                // l'utente avvii il video, loading="lazy" rimanda la richiesta al momento in
                // cui il riquadro entra nel viewport e referrerpolicy limita i dati inviati.
                ?>
-               <div class="video-container" style="position: relative; padding-bottom: 56.25%; height: 0; overflow: hidden; max-width: 100%; border-radius: 8px;">
+               <div class="firepunch-video">
                   <iframe
                         src="https://www.youtube-nocookie.com/embed/oEg8D7W3K1U"
                         title="FirePunch Tutorial"
                         loading="lazy"
                         referrerpolicy="strict-origin-when-cross-origin"
-                        style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;"
                         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                         allowfullscreen>
                   </iframe>
                </div>
                
-               <hr style="border: 0; border-top: 1px solid #f0f0f1; margin: 15px 0;">
+               <hr>
 
-               <h3 style="font-size: 1.1em; margin-bottom: 5px;">1. <?php esc_html_e( 'ACF Standard example', 'firepunch-images-for-acf' ); ?></h3>
-               <p style="margin-top: 0; color: #646970;"><?php esc_html_e( 'Use this approach to retrieve a specific ACF image field, while maintaining a fallback in case the plugin is uninstalled.', 'firepunch-images-for-acf' ); ?></p>
-               <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #3582c4; overflow-x: auto; font-family: monospace; direction: ltr;"><code>&lt;figure&gt;
+               <h3>1. <?php esc_html_e( 'ACF Standard example', 'firepunch-images-for-acf' ); ?></h3>
+               <p><?php esc_html_e( 'Use this approach to retrieve a specific ACF image field, while maintaining a fallback in case the plugin is uninstalled.', 'firepunch-images-for-acf' ); ?></p>
+               <pre><code>&lt;figure&gt;
    &lt;?php if($acf_img_field): ?&gt;
       &lt;?php if ( function_exists('firepunch_img') ) {
          $img_id = $acf_img_field['ID']; 
@@ -3133,11 +3141,11 @@ https://example.com/wp-content/uploads/immagine.jpg.webp</code></pre>
    &lt;?php endif; ?&gt;
 &lt;/figure&gt;</code></pre>
 
-               <hr style="border: 0; border-top: 1px solid #f0f0f1; margin: 15px 0;">
+               <hr>
 
-               <h3 style="font-size: 1.1em; margin-top: 20px; margin-bottom: 5px;">2. <?php esc_html_e( 'ACF example with Specific Size and Lazy Loading', 'firepunch-images-for-acf' ); ?></h3>
-               <p style="margin-top: 0; color: #646970;"><?php esc_html_e( 'Use this approach to request a specific image size (e.g., large) while also enabling native lazy loading.', 'firepunch-images-for-acf' ); ?></p>
-               <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #3582c4; overflow-x: auto; font-family: monospace; direction: ltr;"><code>&lt;figure&gt;
+               <h3>2. <?php esc_html_e( 'ACF example with Specific Size and Lazy Loading', 'firepunch-images-for-acf' ); ?></h3>
+               <p><?php esc_html_e( 'Use this approach to request a specific image size (e.g., large) while also enabling native lazy loading.', 'firepunch-images-for-acf' ); ?></p>
+               <pre><code>&lt;figure&gt;
    &lt;?php if($acf_img_field): ?&gt;
       &lt;?php if ( function_exists('firepunch_img') ) {
          $img_id = $acf_img_field['ID']; 
@@ -3148,11 +3156,11 @@ https://example.com/wp-content/uploads/immagine.jpg.webp</code></pre>
    &lt;?php endif; ?&gt;
 &lt;/figure&gt;</code></pre>
 
-               <hr style="border: 0; border-top: 1px solid #f0f0f1; margin: 15px 0;">
+               <hr>
 
-               <h3 style="font-size: 1.1em; margin-top: 20px; margin-bottom: 5px;">3. <?php esc_html_e( 'WordPress Native Example (Automatic Integration)', 'firepunch-images-for-acf' ); ?></h3>
-               <p style="margin-top: 0; color: #646970;"><?php esc_html_e( 'Use this approach if you prefer core WordPress functions. The plugin automatically intercepts and rewrites the output into a picture tag with no extra checks needed.', 'firepunch-images-for-acf' ); ?></p>
-               <pre style="background: #f6f7f7; padding: 15px; border-left: 4px solid #3582c4; overflow-x: auto; font-family: monospace; direction: ltr;"><code>&lt;figure&gt;
+               <h3>3. <?php esc_html_e( 'WordPress Native Example (Automatic Integration)', 'firepunch-images-for-acf' ); ?></h3>
+               <p><?php esc_html_e( 'Use this approach if you prefer core WordPress functions. The plugin automatically intercepts and rewrites the output into a picture tag with no extra checks needed.', 'firepunch-images-for-acf' ); ?></p>
+               <pre><code>&lt;figure&gt;
    &lt;?php if ( ! empty( $attachment_id ) ) {
       echo wp_get_attachment_image( $attachment_id, 'large', false, array( 'loading' => 'lazy' ) );
    } ?&gt;

@@ -1,0 +1,142 @@
+.firepunch-settings {
+	max-width: 1080px;
+}
+
+.firepunch-settings .nav-tab-wrapper {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.firepunch-settings .nav-tab {
+	margin: 0 0 -1px;
+	border-radius: 6px 6px 0 0;
+}
+
+.firepunch-card {
+	margin-top: 20px;
+	padding: 24px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 10px;
+	box-shadow: 0 1px 2px rgb(0 0 0 / 5%);
+	overflow-wrap: anywhere;
+}
+
+.firepunch-card > h2,
+.firepunch-card > summary {
+	margin: 0;
+	color: #1d2327;
+	font-size: 18px;
+	font-weight: 600;
+	line-height: 1.4;
+}
+
+.firepunch-card h3 {
+	margin: 0;
+	font-size: 15px;
+	line-height: 1.4;
+}
+
+.firepunch-card p,
+.firepunch-card :is(ul, ol, dl, pre, details, fieldset),
+.firepunch-results,
+.firepunch-video {
+	margin-block: 16px 0;
+	line-height: 1.6;
+}
+
+.firepunch-card :is(h3, legend) + p {
+	margin-top: 8px;
+}
+
+.firepunch-card summary {
+	cursor: pointer;
+}
+
+.firepunch-card :is(summary, legend, label[for]) {
+	font-weight: 600;
+}
+
+.firepunch-card label[for] {
+	display: inline-block;
+	min-width: 120px;
+}
+
+.firepunch-card fieldset > label {
+	display: inline-block;
+	margin-block-start: 12px;
+	margin-inline-end: 16px;
+}
+
+.firepunch-card p.submit {
+	margin: 20px 0 0;
+	padding: 0;
+}
+
+.firepunch-card .submit .button-primary {
+	padding: 6px 16px;
+	min-height: 36px;
+	line-height: 1.5;
+	white-space: normal;
+	border-radius: 5px;
+}
+
+.firepunch-card button[aria-disabled="true"] {
+	opacity: 0.65;
+	cursor: wait;
+}
+
+.firepunch-card progress {
+	width: min(80%, 30em);
+	height: 1.25em;
+	vertical-align: middle;
+}
+
+.firepunch-results,
+.firepunch-card pre {
+	overflow-x: auto;
+}
+
+.firepunch-card pre {
+	padding: 16px;
+	background: #f6f7f7;
+	border-inline-start: 4px solid var(--wp-admin-theme-color, #2271b1);
+	direction: ltr;
+}
+
+.firepunch-card pre code {
+	padding: 0;
+	background: transparent;
+}
+
+.firepunch-card hr {
+	margin: 24px 0;
+	border: 0;
+	border-top: 1px solid #dcdcde;
+}
+
+.firepunch-video iframe {
+	display: block;
+	width: 100%;
+	aspect-ratio: 16 / 9;
+	border: 0;
+	border-radius: 8px;
+}
+
+@media (max-width: 782px) {
+	.firepunch-card {
+		margin-top: 16px;
+		padding: 16px;
+	}
+
+	.firepunch-card label[for] {
+		display: block;
+		margin-bottom: 8px;
+	}
+
+	.firepunch-card .submit .button-primary {
+		min-height: 44px;
+		margin-bottom: 0;
+	}
+}

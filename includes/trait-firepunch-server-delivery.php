@@ -551,7 +551,7 @@ trait FirePunch_Server_Delivery {
 		$state     = get_option( self::SERVER_OPTION, array() );
 		$locations = $this->server_locations();
 		?>
-		<div class="card" style="max-width: 1080px;">
+		<div class="firepunch-card">
 			<h2><?php esc_html_e( 'Server delivery', 'firepunch-images-for-acf' ); ?></h2>
 			<p><?php
 				echo esc_html( empty( $state['mode'] )
@@ -568,7 +568,7 @@ trait FirePunch_Server_Delivery {
 				<details>
 					<summary><?php esc_html_e( 'nginx configuration', 'firepunch-images-for-acf' ); ?></summary>
 					<p><?php esc_html_e( 'Adapt the PHP-FPM address. Apply the image location only to public uploads and carry over any existing access restrictions. Check with nginx -t, reload nginx, then select nginx below.', 'firepunch-images-for-acf' ); ?></p>
-					<pre style="overflow:auto;"><code><?php echo esc_html( $this->nginx_server_snippet( $locations ) ); ?></code></pre>
+					<pre><code><?php echo esc_html( $this->nginx_server_snippet( $locations ) ); ?></code></pre>
 				</details>
 			<?php endif; ?>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
@@ -581,7 +581,7 @@ trait FirePunch_Server_Delivery {
 						<option value="nginx" <?php selected( 'nginx', $state['mode'] ?? '' ); ?>>nginx</option>
 					</select>
 				</p>
-				<?php submit_button( __( 'Verify and apply', 'firepunch-images-for-acf' ), 'secondary', 'submit', false ); ?>
+				<?php submit_button( __( 'Verify and apply', 'firepunch-images-for-acf' ), 'primary' ); ?>
 			</form>
 		</div>
 		<?php
